@@ -87,15 +87,15 @@ def build_reaction_keyboard(c0: int = 0, c1: int = 0, c2: int = 0) -> InlineKeyb
     return InlineKeyboardMarkup([
         [
             InlineKeyboardButton(
-                f"🔥 Loot Deal ({c0})",
+                f"🔥 Loot ({c0})",
                 callback_data=f"vote:0:{c0}:{c1}:{c2}",
             ),
             InlineKeyboardButton(
-                f"👎 Overpriced ({c1})",
+                f"👎 Costly ({c1})",
                 callback_data=f"vote:1:{c0}:{c1}:{c2}",
             ),
             InlineKeyboardButton(
-                f"❌ Deal Over ({c2})",
+                f"❌ Over ({c2})",
                 callback_data=f"vote:2:{c0}:{c1}:{c2}",
             ),
         ]
