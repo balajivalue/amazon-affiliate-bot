@@ -1,3 +1,4 @@
+import html
 import os
 import re
 import sys
@@ -5,6 +6,7 @@ import traceback
 from urllib.parse import urlparse, parse_qs, urlencode, urlunparse, unquote
 import httpx
 from telegram import Update, LinkPreviewOptions
+from telegram.constants import ParseMode
 from telegram.ext import ApplicationBuilder, MessageHandler, filters, ContextTypes
 
 URL_REGEX = re.compile(r"https?://\S+")
@@ -21,7 +23,7 @@ BLOAT_KEYS = {
     "camp", "creative", "creativeasin", "ascsubtag", "gclid", "fbclid",
     "social_share", "starsleft", "skiptwisterog", "dchild",
     "nsdoptoutparam", "sbo", "mcid", "hydadcr", "th", "psc", "keywords",
-    "smid", "ufe",
+    "smid", "ufe", "ds", "rnid", "btn_type", "btn_ref",
 }
 
 HEADERS = {
@@ -145,6 +147,35 @@ async def convert_amazon_url(url: str) -> str:
     return urlunparse(("https", short_host, clean_path, "", new_query, ""))
 
 
+async def format_message_html(text: str):
+    parts = []
+    last_idx = 0
+    changed = False
+
+    for match in URL_REGEX.finditer(text):
+        parts.append(html.escape(text[last_idx:match.start()]))
+        raw_url = match.group(0)
+        clean_url = raw_url.rstrip(".,)!?")
+        suffix = raw_url[len(clean_url):]
+
+        converted = await convert_amazon_url(clean_url)
+        if converted != clean_url:
+            changed = True
+            safe_href = html.escape(converted, quote=True)
+            if len(converted) > 65:
+                parts.append(f'<a href="{safe_href}">👉 Grab Deal on Amazon</a>')
+            else:
+                parts.append(f'<a href="{safe_href}">{html.escape(converted)}</a>')
+        else:
+            parts.append(html.escape(clean_url))
+
+        parts.append(html.escape(suffix))
+        last_idx = match.end()
+
+    parts.append(html.escape(text[last_idx:]))
+    return "".join(parts), changed
+
+
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     message = update.message
     if not message or message.chat.type != "private":
@@ -154,25 +185,15 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not text:
         return
 
-    urls = URL_REGEX.findall(text)
-    if not urls:
+    if not URL_REGEX.search(text):
         return
 
-    new_text = text
-    changed = False
-
-    for url in urls:
-        clean_url = url.rstrip(".,)!?")
-        converted = await convert_amazon_url(clean_url)
-        if converted != clean_url:
-            new_text = new_text.replace(clean_url, converted)
-            changed = True
-
+    new_html, changed = await format_message_html(text)
     if not changed:
         return
 
     is_media = bool(message.photo or message.video)
-    final_text = append_footer(new_text, is_media=is_media)
+    final_html = append_footer(new_html, is_media=is_media)
 
     if CHANNEL_ID:
         try:
@@ -180,22 +201,26 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await context.bot.send_photo(
                     chat_id=CHANNEL_ID,
                     photo=message.photo[-1].file_id,
-                    caption=final_text,
+                    caption=final_html,
+                    parse_mode=ParseMode.HTML,
                 )
             elif message.video:
                 await context.bot.send_video(
                     chat_id=CHANNEL_ID,
                     video=message.video.file_id,
-                    caption=final_text,
+                    caption=final_html,
+                    parse_mode=ParseMode.HTML,
                 )
             else:
                 await context.bot.send_message(
                     chat_id=CHANNEL_ID,
-                    text=final_text,
+                    text=final_html,
+                    parse_mode=ParseMode.HTML,
                     link_preview_options=NO_PREVIEW,
                 )
             await message.reply_text(
-                f"✅ Posted to {CHANNEL_ID}!\n\n{final_text}",
+                f"✅ Posted to {html.escape(CHANNEL_ID)}!\n\n{final_html}",
+                parse_mode=ParseMode.HTML,
                 link_preview_options=NO_PREVIEW,
             )
         except Exception as e:
@@ -205,7 +230,11 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "Check that your bot is added as an Admin in your channel with 'Post Messages' turned ON."
             )
     else:
-        await message.reply_text(final_text, link_preview_options=NO_PREVIEW)
+        await message.reply_text(
+            final_html,
+            parse_mode=ParseMode.HTML,
+            link_preview_options=NO_PREVIEW,
+        )
 
 
 def main():
@@ -253,4 +282,3 @@ if __name__ == "__main__":
         sys.stdout.flush()
         sys.stderr.flush()
         sys.exit(1)
-
