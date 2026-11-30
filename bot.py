@@ -5,9 +5,20 @@ import sys
 import traceback
 from urllib.parse import urlparse, parse_qs, urlencode, urlunparse, unquote
 import httpx
-from telegram import Update, LinkPreviewOptions
+from telegram import (
+    Update,
+    LinkPreviewOptions,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+)
 from telegram.constants import ParseMode
-from telegram.ext import ApplicationBuilder, MessageHandler, filters, ContextTypes
+from telegram.ext import (
+    ApplicationBuilder,
+    MessageHandler,
+    CallbackQueryHandler,
+    filters,
+    ContextTypes,
+)
 
 URL_REGEX = re.compile(r"https?://\S+")
 ASIN_REGEX = re.compile(
@@ -15,6 +26,18 @@ ASIN_REGEX = re.compile(
     re.IGNORECASE,
 )
 AMAZON_DOMAINS = ("amazon.", "amzn.to", "amzn.in", "a.co")
+
+COMPETITOR_TG_LINK_REGEX = re.compile(
+    r"https?://(?:www\.)?(?:t\.me|telegram\.me)/\S+",
+    re.IGNORECASE,
+)
+MENTION_REGEX = re.compile(r"(?<!\w)@([A-Za-z0-9_]{3,})")
+ALLOWED_HANDLES = {"balajivaluezone", "shreebalaji1"}
+EMPTY_PROMO_LINE_REGEX = re.compile(
+    r"(?im)^[\s👉👇🔗📢✅🔥💥•\-|:;]*"
+    r"(?:join(?:\s+us|\s+now|\s+here|\s+channel)?|follow(?:\s+us)?|subscribe|channel|telegram|via|credit|shared\s+by)"
+    r"[\s:;\-👉👇🔗📢•|]*$"
+)
 
 BLOAT_PREFIXES = ("pf_rd_", "pd_rd_", "utm_", "hv", "gad_", "mk_")
 BLOAT_KEYS = {
@@ -36,16 +59,15 @@ HEADERS = {
 
 NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
 
-POST_FOOTER = (
-    "\n\nVerified deal by Balaji Value Zone. "
-    "Kindly share the channel link with your groups\n"
-    "https://t.me/balajivaluezone"
-)
-
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 AFFILIATE_TAG = os.environ.get("AFFILIATE_TAG", "").strip()
 RAW_SECRET = os.environ.get("WEBHOOK_SECRET", "myaffiliatebot2026").strip()
 WEBHOOK_SECRET = re.sub(r"[^A-Za-z0-9_-]", "", RAW_SECRET) or "myaffiliatebot2026"
+
+RAW_ADMIN_IDS = os.environ.get("ADMIN_ID", "").strip()
+ADMIN_IDS = {int(x.strip()) for x in RAW_ADMIN_IDS.split(",") if x.strip().isdigit()}
+
+USER_VOTES = {}
 
 
 def normalize_channel_id(raw: str) -> str:
@@ -61,13 +83,44 @@ def normalize_channel_id(raw: str) -> str:
 CHANNEL_ID = normalize_channel_id(os.environ.get("CHANNEL_ID", ""))
 
 
-def append_footer(text: str, is_media: bool = False) -> str:
-    if "t.me/balajivaluezone" in text.lower():
-        return text
-    limit = 1024 if is_media else 4000
-    if len(text) + len(POST_FOOTER) <= limit:
-        return f"{text}{POST_FOOTER}"
-    return text
+def build_reaction_keyboard(c0: int = 0, c1: int = 0, c2: int = 0) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(
+                f"🔥 Loot Deal ({c0})",
+                callback_data=f"vote:0:{c0}:{c1}:{c2}",
+            ),
+            InlineKeyboardButton(
+                f"👎 Overpriced ({c1})",
+                callback_data=f"vote:1:{c0}:{c1}:{c2}",
+            ),
+            InlineKeyboardButton(
+                f"❌ Deal Over ({c2})",
+                callback_data=f"vote:2:{c0}:{c1}:{c2}",
+            ),
+        ]
+    ])
+
+
+def clean_competitor_tags(text: str) -> str:
+    def replace_tg_link(match):
+        url = match.group(0)
+        if "balajivaluezone" in url.lower():
+            return url
+        return ""
+
+    def replace_mention(match):
+        handle = match.group(1)
+        if handle.lower() in ALLOWED_HANDLES:
+            return f"@{handle}"
+        return ""
+
+    cleaned = COMPETITOR_TG_LINK_REGEX.sub(replace_tg_link, text)
+    cleaned = MENTION_REGEX.sub(replace_mention, cleaned)
+    cleaned = EMPTY_PROMO_LINE_REGEX.sub("", cleaned)
+    cleaned = re.sub(r"[ \t]+\n", "\n", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
 
 
 def extract_asin(parsed):
@@ -176,24 +229,78 @@ async def format_message_html(text: str):
     return "".join(parts), changed
 
 
+async def handle_vote(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not query or not query.data:
+        return
+
+    parts = query.data.split(":")
+    if len(parts) != 5 or parts[0] != "vote":
+        return
+
+    try:
+        choice = int(parts[1])
+        counts = [int(parts[2]), int(parts[3]), int(parts[4])]
+    except ValueError:
+        return
+
+    if choice not in (0, 1, 2):
+        return
+
+    msg = query.message
+    user = query.from_user
+    if msg and user:
+        if len(USER_VOTES) > 10000:
+            USER_VOTES.clear()
+
+        vote_key = (msg.chat_id, msg.message_id, user.id)
+        prev_choice = USER_VOTES.get(vote_key)
+
+        if prev_choice == choice:
+            await query.answer("You already voted for this!", show_alert=False)
+            return
+
+        if prev_choice is not None:
+            counts[prev_choice] = max(0, counts[prev_choice] - 1)
+
+        counts[choice] += 1
+        USER_VOTES[vote_key] = choice
+    else:
+        counts[choice] += 1
+
+    try:
+        await query.edit_message_reply_markup(
+            reply_markup=build_reaction_keyboard(*counts)
+        )
+    except Exception:
+        pass
+
+    await query.answer("Thanks for your feedback!", show_alert=False)
+
+
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     message = update.message
     if not message or message.chat.type != "private":
         return
 
+    if ADMIN_IDS:
+        sender_id = message.from_user.id if message.from_user else None
+        if sender_id not in ADMIN_IDS:
+            return
+
     text = message.text or message.caption
     if not text:
         return
 
-    if not URL_REGEX.search(text):
+    cleaned_text = clean_competitor_tags(text)
+    if not URL_REGEX.search(cleaned_text):
         return
 
-    new_html, changed = await format_message_html(text)
+    final_html, changed = await format_message_html(cleaned_text)
     if not changed:
         return
 
-    is_media = bool(message.photo or message.video)
-    final_html = append_footer(new_html, is_media=is_media)
+    keyboard = build_reaction_keyboard(0, 0, 0)
 
     if CHANNEL_ID:
         try:
@@ -203,6 +310,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     photo=message.photo[-1].file_id,
                     caption=final_html,
                     parse_mode=ParseMode.HTML,
+                    reply_markup=keyboard,
                 )
             elif message.video:
                 await context.bot.send_video(
@@ -210,6 +318,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     video=message.video.file_id,
                     caption=final_html,
                     parse_mode=ParseMode.HTML,
+                    reply_markup=keyboard,
                 )
             else:
                 await context.bot.send_message(
@@ -217,6 +326,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     text=final_html,
                     parse_mode=ParseMode.HTML,
                     link_preview_options=NO_PREVIEW,
+                    reply_markup=keyboard,
                 )
             await message.reply_text(
                 f"✅ Posted to {html.escape(CHANNEL_ID)}!\n\n{final_html}",
@@ -234,6 +344,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             final_html,
             parse_mode=ParseMode.HTML,
             link_preview_options=NO_PREVIEW,
+            reply_markup=keyboard,
         )
 
 
@@ -248,6 +359,7 @@ def main():
         sys.exit(1)
 
     app = ApplicationBuilder().token(BOT_TOKEN).build()
+    app.add_handler(CallbackQueryHandler(handle_vote, pattern=r"^vote:"))
     app.add_handler(
         MessageHandler(
             (filters.TEXT | filters.CAPTION) & ~filters.COMMAND,
@@ -267,11 +379,15 @@ def main():
             url_path="webhook",
             webhook_url=webhook_url,
             secret_token=WEBHOOK_SECRET,
+            allowed_updates=Update.ALL_TYPES,
             drop_pending_updates=True,
         )
     else:
         print("Starting in polling mode...", flush=True)
-        app.run_polling(drop_pending_updates=True)
+        app.run_polling(
+            allowed_updates=Update.ALL_TYPES,
+            drop_pending_updates=True,
+        )
 
 
 if __name__ == "__main__":
