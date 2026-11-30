@@ -22,8 +22,8 @@ BLOAT_KEYS = {
     "content-id", "_encoding", "encoding", "ie", "linkcode", "linkid",
     "camp", "creative", "creativeasin", "ascsubtag", "gclid", "fbclid",
     "social_share", "starsleft", "skiptwisterog", "dchild",
-    "nsdoptoutparam", "sbo", "mcid", "hydadcr", "th", "psc", "keywords",
-    "smid", "ufe", "ds", "rnid", "btn_type", "btn_ref",
+    "nsdoptoutparam", "sbo", "mcid", "hydadcr", "th", "psc",
+    "smid", "ufe", "btn_type", "btn_ref",
 }
 
 HEADERS = {
@@ -127,14 +127,14 @@ async def convert_amazon_url(url: str) -> str:
     if "amazon." not in host:
         return url
 
-    short_host = host[4:] if host.startswith("www.") else host
+    clean_host = f"www.{host}" if host.startswith("amazon.") else host
 
     asin = extract_asin(parsed)
     if asin:
-        return f"https://{short_host}/dp/{asin}?tag={AFFILIATE_TAG}"
+        return f"https://{clean_host}/dp/{asin}?tag={AFFILIATE_TAG}"
 
     clean_path = re.sub(r"/ref=[^/?#]*", "", parsed.path)
-    raw_query = parse_qs(parsed.query)
+    raw_query = parse_qs(parsed.query, keep_blank_values=True)
     clean_query = {}
     for k, v in raw_query.items():
         kl = k.lower()
@@ -144,7 +144,7 @@ async def convert_amazon_url(url: str) -> str:
 
     clean_query["tag"] = [AFFILIATE_TAG]
     new_query = urlencode(clean_query, doseq=True)
-    return urlunparse(("https", short_host, clean_path, "", new_query, ""))
+    return urlunparse(("https", clean_host, clean_path, "", new_query, ""))
 
 
 async def format_message_html(text: str):
