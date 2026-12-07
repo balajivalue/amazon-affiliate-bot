@@ -28,13 +28,14 @@ ASIN_REGEX = re.compile(
 AMAZON_DOMAINS = ("amazon.", "amzn.to", "amzn.in", "a.co")
 
 IMAGE_PATTERNS = (
+    re.compile(r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\'](https://[^"\']+)["\']', re.IGNORECASE),
+    re.compile(r'<meta[^>]+content=["\'](https://[^"\']+)["\'][^>]+property=["\']og:image["\']', re.IGNORECASE),
     re.compile(r'"hiRes"\s*:\s*"(https://m\.media-amazon\.com/images/I/[^"]+\.(?:jpg|jpeg|png|webp))"', re.IGNORECASE),
     re.compile(r'data-old-hires="(https://m\.media-amazon\.com/images/I/[^"]+\.(?:jpg|jpeg|png|webp))"', re.IGNORECASE),
     re.compile(r'"large"\s*:\s*"(https://m\.media-amazon\.com/images/I/[^"]+\.(?:jpg|jpeg|png|webp))"', re.IGNORECASE),
     re.compile(r'id="landingImage"[^>]+src="(https://[^"]+\.(?:jpg|jpeg|png|webp))"', re.IGNORECASE),
-    re.compile(r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\'](https://[^"\']+)["\']', re.IGNORECASE),
 )
-BAD_IMAGE_TERMS = ("sprite", "logo", "icon", "pixel", "captcha", ".gif")
+BAD_IMAGE_TERMS = ("sprite", "logo", "icon", "pixel", "captcha", "amazon-avatars", ".gif")
 
 COMPETITOR_TG_LINK_REGEX = re.compile(
     r"https?://(?:www\.)?(?:t\.me|telegram\.me)/\S+",
@@ -58,15 +59,10 @@ BLOAT_KEYS = {
     "smid", "ufe", "btn_type", "btn_ref",
 }
 
-HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/124.0.0.0 Safari/537.36"
-    ),
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
-    "Accept-Language": "en-IN,en;q=0.9",
-}
+SOCIAL_USER_AGENTS = (
+    "WhatsApp/2.24.18.78 A",
+    "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
+)
 
 NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
 
@@ -157,9 +153,10 @@ def extract_asin(parsed):
 
 async def expand_short_url(url: str) -> str:
     current = url
+    headers = {"User-Agent": SOCIAL_USER_AGENTS[0]}
     try:
         async with httpx.AsyncClient(
-            follow_redirects=False, timeout=10.0, headers=HEADERS
+            follow_redirects=False, timeout=10.0, headers=headers
         ) as client:
             for _ in range(5):
                 response = await client.get(current)
@@ -176,31 +173,55 @@ async def expand_short_url(url: str) -> str:
     return current
 
 
-async def fetch_amazon_product_image(asin: str):
+async def fetch_amazon_product_image_bytes(asin: str):
     product_url = f"https://www.amazon.in/dp/{asin}"
+    image_url = None
+
+    for ua in SOCIAL_USER_AGENTS:
+        try:
+            async with httpx.AsyncClient(
+                follow_redirects=True,
+                timeout=8.0,
+                headers={"User-Agent": ua, "Accept-Language": "en-IN,en;q=0.9"},
+            ) as client:
+                response = await client.get(product_url)
+                if response.status_code != 200:
+                    continue
+                page_html = response.text
+                if "Type the characters you see in this image" in page_html:
+                    continue
+
+                for pattern in IMAGE_PATTERNS:
+                    match = pattern.search(page_html)
+                    if match:
+                        candidate = html.unescape(match.group(1)).replace("\\/", "/").strip()
+                        lower_cand = candidate.lower()
+                        if candidate.startswith("https://") and not any(
+                            bad in lower_cand for bad in BAD_IMAGE_TERMS
+                        ):
+                            image_url = candidate
+                            break
+                if image_url:
+                    break
+        except Exception:
+            continue
+
+    if not image_url:
+        return None, "Amazon blocked preview fetch"
+
     try:
         async with httpx.AsyncClient(
-            follow_redirects=True, timeout=8.0, headers=HEADERS
+            follow_redirects=True,
+            timeout=8.0,
+            headers={"User-Agent": SOCIAL_USER_AGENTS[0]},
         ) as client:
-            response = await client.get(product_url)
-            if response.status_code != 200:
-                return None
-            page_html = response.text
-            if "Type the characters you see in this image" in page_html:
-                return None
-
-            for pattern in IMAGE_PATTERNS:
-                match = pattern.search(page_html)
-                if match:
-                    candidate = html.unescape(match.group(1)).replace("\\/", "/").strip()
-                    lower_cand = candidate.lower()
-                    if candidate.startswith("https://") and not any(
-                        bad in lower_cand for bad in BAD_IMAGE_TERMS
-                    ):
-                        return candidate
+            img_resp = await client.get(image_url)
+            if img_resp.status_code == 200 and len(img_resp.content) > 3000:
+                return img_resp.content, "ok"
     except Exception:
         pass
-    return None
+
+    return None, "Could not download image file"
 
 
 async def convert_amazon_url(url: str):
@@ -338,129 +359,4 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text_no_flags = re.sub(r"(?i)\s*#nophoto\b", "", text)
 
     cleaned_text = clean_competitor_tags(text_no_flags)
-    if not URL_REGEX.search(cleaned_text):
-        return
-
-    final_html, changed, first_asin = await format_message_html(cleaned_text)
-    if not changed:
-        return
-
-    keyboard = build_reaction_keyboard(0, 0, 0)
-
-    if CHANNEL_ID:
-        try:
-            posted_with_photo = False
-
-            if message.photo:
-                await context.bot.send_photo(
-                    chat_id=CHANNEL_ID,
-                    photo=message.photo[-1].file_id,
-                    caption=final_html,
-                    parse_mode=ParseMode.HTML,
-                    reply_markup=keyboard,
-                )
-                posted_with_photo = True
-            elif message.video:
-                await context.bot.send_video(
-                    chat_id=CHANNEL_ID,
-                    video=message.video.file_id,
-                    caption=final_html,
-                    parse_mode=ParseMode.HTML,
-                    reply_markup=keyboard,
-                )
-            else:
-                if first_asin and not skip_auto_photo and len(final_html) <= 1000:
-                    image_url = await fetch_amazon_product_image(first_asin)
-                    if image_url:
-                        try:
-                            await context.bot.send_photo(
-                                chat_id=CHANNEL_ID,
-                                photo=image_url,
-                                caption=final_html,
-                                parse_mode=ParseMode.HTML,
-                                reply_markup=keyboard,
-                            )
-                            posted_with_photo = True
-                        except Exception:
-                            posted_with_photo = False
-
-                if not posted_with_photo:
-                    await context.bot.send_message(
-                        chat_id=CHANNEL_ID,
-                        text=final_html,
-                        parse_mode=ParseMode.HTML,
-                        link_preview_options=NO_PREVIEW,
-                        reply_markup=keyboard,
-                    )
-
-            status_label = "with photo " if posted_with_photo else ""
-            await message.reply_text(
-                f"✅ Posted {status_label}to {html.escape(CHANNEL_ID)}!\n\n{final_html}",
-                parse_mode=ParseMode.HTML,
-                link_preview_options=NO_PREVIEW,
-            )
-        except Exception as e:
-            await message.reply_text(
-                f"⚠️ Link converted, but could not post to {CHANNEL_ID}.\n"
-                f"Reason: {e}\n\n"
-                "Check that your bot is added as an Admin in your channel with 'Post Messages' turned ON."
-            )
-    else:
-        await message.reply_text(
-            final_html,
-            parse_mode=ParseMode.HTML,
-            link_preview_options=NO_PREVIEW,
-            reply_markup=keyboard,
-        )
-
-
-def main():
-    print("Starting bot script...", flush=True)
-
-    if not BOT_TOKEN:
-        print("ERROR: BOT_TOKEN is missing in Render Environment Variables.", flush=True)
-        sys.exit(1)
-    if not AFFILIATE_TAG:
-        print("ERROR: AFFILIATE_TAG is missing in Render Environment Variables.", flush=True)
-        sys.exit(1)
-
-    app = ApplicationBuilder().token(BOT_TOKEN).build()
-    app.add_handler(CallbackQueryHandler(handle_vote, pattern=r"^vote:"))
-    app.add_handler(
-        MessageHandler(
-            (filters.TEXT | filters.CAPTION) & ~filters.COMMAND,
-            handle_message,
-        )
-    )
-
-    render_url = os.environ.get("RENDER_EXTERNAL_URL", "").strip()
-
-    if render_url:
-        port = int(os.environ.get("PORT", 10000))
-        webhook_url = f"{render_url.rstrip('/')}/webhook"
-        print(f"Starting webhook on port {port} ({webhook_url})", flush=True)
-        app.run_webhook(
-            listen="0.0.0.0",
-            port=port,
-            url_path="webhook",
-            webhook_url=webhook_url,
-            secret_token=WEBHOOK_SECRET,
-            allowed_updates=Update.ALL_TYPES,
-            drop_pending_updates=True,
-        )
-    else:
-        print("Starting in polling mode...", flush=True)
-        app.run_polling(
-            allowed_updates=Update.ALL_TYPES,
-            drop_pending_updates=True,
-        )
-
-
-if __name__ == "__main__":
-    try:
-        main()
-    except Exception:
-        traceback.print_exc()
-        sys.stdout.flush()
-        sys.stderr.flush()
-        sys.exit(1)
+    if not URL_REGEX.
