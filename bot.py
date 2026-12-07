@@ -27,6 +27,15 @@ ASIN_REGEX = re.compile(
 )
 AMAZON_DOMAINS = ("amazon.", "amzn.to", "amzn.in", "a.co")
 
+IMAGE_PATTERNS = (
+    re.compile(r'"hiRes"\s*:\s*"(https://m\.media-amazon\.com/images/I/[^"]+\.(?:jpg|jpeg|png|webp))"', re.IGNORECASE),
+    re.compile(r'data-old-hires="(https://m\.media-amazon\.com/images/I/[^"]+\.(?:jpg|jpeg|png|webp))"', re.IGNORECASE),
+    re.compile(r'"large"\s*:\s*"(https://m\.media-amazon\.com/images/I/[^"]+\.(?:jpg|jpeg|png|webp))"', re.IGNORECASE),
+    re.compile(r'id="landingImage"[^>]+src="(https://[^"]+\.(?:jpg|jpeg|png|webp))"', re.IGNORECASE),
+    re.compile(r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\'](https://[^"\']+)["\']', re.IGNORECASE),
+)
+BAD_IMAGE_TERMS = ("sprite", "logo", "icon", "pixel", "captcha", ".gif")
+
 COMPETITOR_TG_LINK_REGEX = re.compile(
     r"https?://(?:www\.)?(?:t\.me|telegram\.me)/\S+",
     re.IGNORECASE,
@@ -53,8 +62,10 @@ HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
         "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/120.0.0.0 Safari/537.36"
-    )
+        "Chrome/124.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
+    "Accept-Language": "en-IN,en;q=0.9",
 }
 
 NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
@@ -165,12 +176,39 @@ async def expand_short_url(url: str) -> str:
     return current
 
 
-async def convert_amazon_url(url: str) -> str:
+async def fetch_amazon_product_image(asin: str):
+    product_url = f"https://www.amazon.in/dp/{asin}"
+    try:
+        async with httpx.AsyncClient(
+            follow_redirects=True, timeout=8.0, headers=HEADERS
+        ) as client:
+            response = await client.get(product_url)
+            if response.status_code != 200:
+                return None
+            page_html = response.text
+            if "Type the characters you see in this image" in page_html:
+                return None
+
+            for pattern in IMAGE_PATTERNS:
+                match = pattern.search(page_html)
+                if match:
+                    candidate = html.unescape(match.group(1)).replace("\\/", "/").strip()
+                    lower_cand = candidate.lower()
+                    if candidate.startswith("https://") and not any(
+                        bad in lower_cand for bad in BAD_IMAGE_TERMS
+                    ):
+                        return candidate
+    except Exception:
+        pass
+    return None
+
+
+async def convert_amazon_url(url: str):
     parsed = urlparse(url)
     host = parsed.netloc.lower()
 
     if not any(domain in host for domain in AMAZON_DOMAINS):
-        return url
+        return url, None
 
     if any(short in host for short in ("amzn.to", "amzn.in", "a.co")):
         url = await expand_short_url(url)
@@ -178,13 +216,13 @@ async def convert_amazon_url(url: str) -> str:
         host = parsed.netloc.lower()
 
     if "amazon." not in host:
-        return url
+        return url, None
 
     clean_host = f"www.{host}" if host.startswith("amazon.") else host
 
     asin = extract_asin(parsed)
     if asin:
-        return f"https://{clean_host}/dp/{asin}?tag={AFFILIATE_TAG}"
+        return f"https://{clean_host}/dp/{asin}?tag={AFFILIATE_TAG}", asin
 
     clean_path = re.sub(r"/ref=[^/?#]*", "", parsed.path)
     raw_query = parse_qs(parsed.query, keep_blank_values=True)
@@ -197,13 +235,14 @@ async def convert_amazon_url(url: str) -> str:
 
     clean_query["tag"] = [AFFILIATE_TAG]
     new_query = urlencode(clean_query, doseq=True)
-    return urlunparse(("https", clean_host, clean_path, "", new_query, ""))
+    return urlunparse(("https", clean_host, clean_path, "", new_query, "")), None
 
 
 async def format_message_html(text: str):
     parts = []
     last_idx = 0
     changed = False
+    first_asin = None
 
     for match in URL_REGEX.finditer(text):
         parts.append(html.escape(text[last_idx:match.start()]))
@@ -211,7 +250,10 @@ async def format_message_html(text: str):
         clean_url = raw_url.rstrip(".,)!?")
         suffix = raw_url[len(clean_url):]
 
-        converted = await convert_amazon_url(clean_url)
+        converted, asin = await convert_amazon_url(clean_url)
+        if asin and not first_asin:
+            first_asin = asin
+
         if converted != clean_url:
             changed = True
             safe_href = html.escape(converted, quote=True)
@@ -226,7 +268,7 @@ async def format_message_html(text: str):
         last_idx = match.end()
 
     parts.append(html.escape(text[last_idx:]))
-    return "".join(parts), changed
+    return "".join(parts), changed, first_asin
 
 
 async def handle_vote(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -292,11 +334,14 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not text:
         return
 
-    cleaned_text = clean_competitor_tags(text)
+    skip_auto_photo = bool(re.search(r"(?i)#nophoto\b", text))
+    text_no_flags = re.sub(r"(?i)\s*#nophoto\b", "", text)
+
+    cleaned_text = clean_competitor_tags(text_no_flags)
     if not URL_REGEX.search(cleaned_text):
         return
 
-    final_html, changed = await format_message_html(cleaned_text)
+    final_html, changed, first_asin = await format_message_html(cleaned_text)
     if not changed:
         return
 
@@ -304,6 +349,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if CHANNEL_ID:
         try:
+            posted_with_photo = False
+
             if message.photo:
                 await context.bot.send_photo(
                     chat_id=CHANNEL_ID,
@@ -312,6 +359,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     parse_mode=ParseMode.HTML,
                     reply_markup=keyboard,
                 )
+                posted_with_photo = True
             elif message.video:
                 await context.bot.send_video(
                     chat_id=CHANNEL_ID,
@@ -321,15 +369,33 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     reply_markup=keyboard,
                 )
             else:
-                await context.bot.send_message(
-                    chat_id=CHANNEL_ID,
-                    text=final_html,
-                    parse_mode=ParseMode.HTML,
-                    link_preview_options=NO_PREVIEW,
-                    reply_markup=keyboard,
-                )
+                if first_asin and not skip_auto_photo and len(final_html) <= 1000:
+                    image_url = await fetch_amazon_product_image(first_asin)
+                    if image_url:
+                        try:
+                            await context.bot.send_photo(
+                                chat_id=CHANNEL_ID,
+                                photo=image_url,
+                                caption=final_html,
+                                parse_mode=ParseMode.HTML,
+                                reply_markup=keyboard,
+                            )
+                            posted_with_photo = True
+                        except Exception:
+                            posted_with_photo = False
+
+                if not posted_with_photo:
+                    await context.bot.send_message(
+                        chat_id=CHANNEL_ID,
+                        text=final_html,
+                        parse_mode=ParseMode.HTML,
+                        link_preview_options=NO_PREVIEW,
+                        reply_markup=keyboard,
+                    )
+
+            status_label = "with photo " if posted_with_photo else ""
             await message.reply_text(
-                f"✅ Posted to {html.escape(CHANNEL_ID)}!\n\n{final_html}",
+                f"✅ Posted {status_label}to {html.escape(CHANNEL_ID)}!\n\n{final_html}",
                 parse_mode=ParseMode.HTML,
                 link_preview_options=NO_PREVIEW,
             )
