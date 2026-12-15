@@ -25,7 +25,26 @@ ASIN_REGEX = re.compile(
     r"/(?:dp|gp/product|gp/aw/d|gp/offer-listing|exec/obidos/ASIN|product|d)/([A-Z0-9]{10})(?:[/?#]|$)",
     re.IGNORECASE,
 )
-AMAZON_DOMAINS = ("amazon.", "amzn.to", "amzn.in", "a.co")
+SHORT_AMAZON_DOMAINS = (
+    "amzn.to",
+    "amzn.in",
+    "amzn.eu",
+    "amzn.asia",
+    "amazn.lt",
+    "amazn.in",
+    "amazn.to",
+    "a.co",
+)
+AMAZON_DOMAINS = ("amazon.",) + SHORT_AMAZON_DOMAINS
+
+META_REFRESH_REGEX = re.compile(
+    r'<meta[^>]+http-equiv=["\']?refresh["\']?[^>]+content=["\'][^"\']*url=([^"\'>\s]+)',
+    re.IGNORECASE,
+)
+JS_REDIRECT_REGEX = re.compile(
+    r'(?:window\.location(?:\.href|\.replace)?|location\.href)\s*(?:=|\()\s*["\'](https?://[^"\']+)["\']',
+    re.IGNORECASE,
+)
 
 IMAGE_PATTERNS = (
     re.compile(r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\'](https://[^"\']+)["\']', re.IGNORECASE),
@@ -57,6 +76,16 @@ BLOAT_KEYS = {
     "social_share", "starsleft", "skiptwisterog", "dchild",
     "nsdoptoutparam", "sbo", "mcid", "hydadcr", "th", "psc",
     "smid", "ufe", "btn_type", "btn_ref",
+}
+
+BROWSER_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Linux; Android 14; Pixel 8) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/124.0.0.0 Mobile Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-IN,en;q=0.9",
 }
 
 SOCIAL_USER_AGENTS = (
@@ -153,12 +182,11 @@ def extract_asin(parsed):
 
 async def expand_short_url(url: str) -> str:
     current = url
-    headers = {"User-Agent": SOCIAL_USER_AGENTS[0]}
     try:
         async with httpx.AsyncClient(
-            follow_redirects=False, timeout=10.0, headers=headers
+            follow_redirects=False, timeout=10.0, headers=BROWSER_HEADERS
         ) as client:
-            for _ in range(5):
+            for _ in range(6):
                 response = await client.get(current)
                 location = response.headers.get("location")
                 if response.is_redirect and location:
@@ -166,8 +194,24 @@ async def expand_short_url(url: str) -> str:
                     parsed = urlparse(current)
                     if "amazon." in parsed.netloc.lower() and extract_asin(parsed):
                         return current
-                else:
-                    break
+                    continue
+
+                if response.status_code == 200 and "amazon." not in urlparse(current).netloc.lower():
+                    body = response.text[:15000]
+                    meta_match = META_REFRESH_REGEX.search(body)
+                    js_match = JS_REDIRECT_REGEX.search(body)
+                    next_url = (
+                        html.unescape(meta_match.group(1))
+                        if meta_match
+                        else (html.unescape(js_match.group(1)) if js_match else None)
+                    )
+                    if next_url:
+                        current = str(response.url.join(next_url))
+                        parsed = urlparse(current)
+                        if "amazon." in parsed.netloc.lower() and extract_asin(parsed):
+                            return current
+                        continue
+                break
     except Exception:
         pass
     return current
@@ -231,7 +275,7 @@ async def convert_amazon_url(url: str):
     if not any(domain in host for domain in AMAZON_DOMAINS):
         return url, None
 
-    if any(short in host for short in ("amzn.to", "amzn.in", "a.co")):
+    if any(short in host for short in SHORT_AMAZON_DOMAINS):
         url = await expand_short_url(url)
         parsed = urlparse(url)
         host = parsed.netloc.lower()
@@ -359,4 +403,141 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text_no_flags = re.sub(r"(?i)\s*#nophoto\b", "", text)
 
     cleaned_text = clean_competitor_tags(text_no_flags)
-    if not URL_REGEX.
+    if not URL_REGEX.search(cleaned_text):
+        return
+
+    final_html, changed, first_asin = await format_message_html(cleaned_text)
+    if not changed:
+        await message.reply_text(
+            "ℹ️ Could not resolve an Amazon product link from that URL (the shortener may have blocked server access or points to another store)."
+        )
+        return
+
+    keyboard = build_reaction_keyboard(0, 0, 0)
+
+    if CHANNEL_ID:
+        try:
+            posted_with_photo = False
+            fallback_note = ""
+
+            if message.photo:
+                await context.bot.send_photo(
+                    chat_id=CHANNEL_ID,
+                    photo=message.photo[-1].file_id,
+                    caption=final_html,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=keyboard,
+                )
+                posted_with_photo = True
+            elif message.video:
+                await context.bot.send_video(
+                    chat_id=CHANNEL_ID,
+                    video=message.video.file_id,
+                    caption=final_html,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=keyboard,
+                )
+            else:
+                if skip_auto_photo:
+                    fallback_note = " (text only: #nophoto)"
+                elif not first_asin:
+                    fallback_note = " (text only: no single product ASIN)"
+                elif len(final_html) > 1000:
+                    fallback_note = " (text only: caption over 1000 chars)"
+                else:
+                    image_bytes, status = await fetch_amazon_product_image_bytes(first_asin)
+                    if image_bytes:
+                        try:
+                            await context.bot.send_photo(
+                                chat_id=CHANNEL_ID,
+                                photo=image_bytes,
+                                caption=final_html,
+                                parse_mode=ParseMode.HTML,
+                                reply_markup=keyboard,
+                            )
+                            posted_with_photo = True
+                        except Exception as photo_err:
+                            fallback_note = f" (text only: {photo_err})"
+                    else:
+                        fallback_note = f" (text only: {status})"
+
+                if not posted_with_photo:
+                    await context.bot.send_message(
+                        chat_id=CHANNEL_ID,
+                        text=final_html,
+                        parse_mode=ParseMode.HTML,
+                        link_preview_options=NO_PREVIEW,
+                        reply_markup=keyboard,
+                    )
+
+            status_label = "with photo " if posted_with_photo else ""
+            await message.reply_text(
+                f"✅ Posted {status_label}to {html.escape(CHANNEL_ID)}!{html.escape(fallback_note)}\n\n{final_html}",
+                parse_mode=ParseMode.HTML,
+                link_preview_options=NO_PREVIEW,
+            )
+        except Exception as e:
+            await message.reply_text(
+                f"⚠️ Link converted, but could not post to {CHANNEL_ID}.\n"
+                f"Reason: {e}\n\n"
+                "Check that your bot is added as an Admin in your channel with 'Post Messages' turned ON."
+            )
+    else:
+        await message.reply_text(
+            final_html,
+            parse_mode=ParseMode.HTML,
+            link_preview_options=NO_PREVIEW,
+            reply_markup=keyboard,
+        )
+
+
+def main():
+    print("Starting bot script...", flush=True)
+
+    if not BOT_TOKEN:
+        print("ERROR: BOT_TOKEN is missing in Render Environment Variables.", flush=True)
+        sys.exit(1)
+    if not AFFILIATE_TAG:
+        print("ERROR: AFFILIATE_TAG is missing in Render Environment Variables.", flush=True)
+        sys.exit(1)
+
+    app = ApplicationBuilder().token(BOT_TOKEN).build()
+    app.add_handler(CallbackQueryHandler(handle_vote, pattern=r"^vote:"))
+    app.add_handler(
+        MessageHandler(
+            (filters.TEXT | filters.CAPTION) & ~filters.COMMAND,
+            handle_message,
+        )
+    )
+
+    render_url = os.environ.get("RENDER_EXTERNAL_URL", "").strip()
+
+    if render_url:
+        port = int(os.environ.get("PORT", 10000))
+        webhook_url = f"{render_url.rstrip('/')}/webhook"
+        print(f"Starting webhook on port {port} ({webhook_url})", flush=True)
+        app.run_webhook(
+            listen="0.0.0.0",
+            port=port,
+            url_path="webhook",
+            webhook_url=webhook_url,
+            secret_token=WEBHOOK_SECRET,
+            allowed_updates=Update.ALL_TYPES,
+            drop_pending_updates=True,
+        )
+    else:
+        print("Starting in polling mode...", flush=True)
+        app.run_polling(
+            allowed_updates=Update.ALL_TYPES,
+            drop_pending_updates=True,
+        )
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        traceback.print_exc()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        sys.exit(1)
