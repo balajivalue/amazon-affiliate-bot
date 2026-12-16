@@ -594,4 +594,122 @@ class WhatsAppWebhookHandler(tornado.web.RequestHandler):
         json_data = self._get_json_body()
         secret = self._param("secret", json_data) or self.request.headers.get("X-Webhook-Secret", "").strip()
 
-        if WEBHO
+                if WEBHOOK_SECRET and secret != WEBHOOK_SECRET:
+            self.set_status(403)
+            self.set_header("Content-Type", "application/json")
+            self.write(json.dumps({"ok": False, "error": "Invalid secret"}))
+            return
+
+        raw_text = self._param("text", json_data)
+        self.set_header("Content-Type", "application/json")
+
+        if not raw_text:
+            self.set_status(400)
+            self.write(json.dumps({"ok": False, "error": "Missing text"}))
+            return
+
+        if is_duplicate_whatsapp(raw_text):
+            print("[WHATSAPP] Skipped duplicate notification.", flush=True)
+            self.set_status(200)
+            self.write(json.dumps({"ok": True, "status": "duplicate_skipped"}))
+            return
+
+        try:
+            result = await publish_converted_deal(self.ptb_app.bot, raw_text)
+            if result.get("ok"):
+                print(f"[WHATSAPP] Auto-posted to {CHANNEL_ID} (ASIN: {result.get('asin')})", flush=True)
+                self.set_status(200)
+                self.write(json.dumps({
+                    "ok": True,
+                    "status": "posted",
+                    "asin": result.get("asin"),
+                    "with_photo": result.get("posted_with_photo"),
+                }))
+            else:
+                print(f"[WHATSAPP] Skipped: {result.get('reason')}", flush=True)
+                self.set_status(200)
+                self.write(json.dumps({"ok": True, "status": "skipped", "reason": result.get("reason")}))
+        except Exception as e:
+            traceback.print_exc()
+            sys.stdout.flush()
+            self.set_status(500)
+            self.write(json.dumps({"ok": False, "error": str(e)}))
+
+    async def get(self):
+        await self._handle_whatsapp()
+
+    async def post(self):
+        await self._handle_whatsapp()
+
+
+async def run_web_server(ptb_app, render_url: str, port: int):
+    await ptb_app.initialize()
+    await ptb_app.start()
+
+    webhook_url = f"{render_url.rstrip('/')}/webhook"
+    await ptb_app.bot.set_webhook(
+        url=webhook_url,
+        secret_token=WEBHOOK_SECRET,
+        allowed_updates=Update.ALL_TYPES,
+        drop_pending_updates=True,
+    )
+
+    web_app = tornado.web.Application([
+        (r"/", HealthHandler),
+        (r"/health", HealthHandler),
+        (r"/webhook", TelegramWebhookHandler, {"ptb_app": ptb_app, "secret_token": WEBHOOK_SECRET}),
+        (r"/whatsapp", WhatsAppWebhookHandler, {"ptb_app": ptb_app}),
+    ])
+    web_app.listen(port, address="0.0.0.0")
+    print(
+        f"Server live on port {port} | Telegram: {webhook_url} | WhatsApp: {render_url.rstrip('/')}/whatsapp",
+        flush=True,
+    )
+    await asyncio.Event().wait()
+
+
+def main():
+    print("Starting bot script...", flush=True)
+
+    if not BOT_TOKEN:
+        print("ERROR: BOT_TOKEN is missing in Render Environment Variables.", flush=True)
+        sys.exit(1)
+    if not AFFILIATE_TAG:
+        print("ERROR: AFFILIATE_TAG is missing in Render Environment Variables.", flush=True)
+        sys.exit(1)
+
+    app = ApplicationBuilder().token(BOT_TOKEN).build()
+    app.add_handler(CallbackQueryHandler(handle_vote, pattern=r"^vote:"))
+    app.add_handler(
+        MessageHandler(
+            (filters.TEXT | filters.CAPTION) & ~filters.COMMAND,
+            handle_message,
+        )
+    )
+
+    render_url = os.environ.get("RENDER_EXTERNAL_URL", "").strip()
+    if not render_url:
+        svc = os.environ.get("RENDER_SERVICE_NAME", "").strip()
+        if svc:
+            render_url = f"https://{svc}.onrender.com"
+
+    if render_url:
+        port = int(os.environ.get("PORT", 10000))
+        asyncio.run(run_web_server(app, render_url, port))
+    else:
+        print("Starting in polling mode...", flush=True)
+        app.run_polling(
+            allowed_updates=Update.ALL_TYPES,
+            drop_pending_updates=True,
+        )
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        traceback.print_exc()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        sys.exit(1)
+
