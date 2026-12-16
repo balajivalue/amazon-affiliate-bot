@@ -594,7 +594,7 @@ class WhatsAppWebhookHandler(tornado.web.RequestHandler):
         json_data = self._get_json_body()
         secret = self._param("secret", json_data) or self.request.headers.get("X-Webhook-Secret", "").strip()
 
-                if WEBHOOK_SECRET and secret != WEBHOOK_SECRET:
+            if WEBHOOK_SECRET and secret != WEBHOOK_SECRET:
             self.set_status(403)
             self.set_header("Content-Type", "application/json")
             self.write(json.dumps({"ok": False, "error": "Invalid secret"}))
