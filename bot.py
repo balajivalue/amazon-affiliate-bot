@@ -1,10 +1,15 @@
+import asyncio
+import hashlib
 import html
+import json
 import os
 import re
 import sys
+import time
 import traceback
 from urllib.parse import urlparse, parse_qs, urlencode, urlunparse, unquote
 import httpx
+import tornado.web
 from telegram import (
     Update,
     LinkPreviewOptions,
@@ -104,6 +109,8 @@ RAW_ADMIN_IDS = os.environ.get("ADMIN_ID", "").strip()
 ADMIN_IDS = {int(x.strip()) for x in RAW_ADMIN_IDS.split(",") if x.strip().isdigit()}
 
 USER_VOTES = {}
+RECENT_WA_POSTS = {}
+DEDUP_TTL_SECONDS = 900  # Ignore duplicate WhatsApp notifications within 15 minutes
 
 
 def normalize_channel_id(raw: str) -> str:
@@ -336,6 +343,97 @@ async def format_message_html(text: str):
     return "".join(parts), changed, first_asin
 
 
+async def publish_converted_deal(bot, raw_text: str, photo_file_id: str = None, video_file_id: str = None):
+    skip_auto_photo = bool(re.search(r"(?i)#nophoto\b", raw_text))
+    text_no_flags = re.sub(r"(?i)\s*#nophoto\b", "", raw_text)
+
+    cleaned_text = clean_competitor_tags(text_no_flags)
+    if not URL_REGEX.search(cleaned_text):
+        return {"ok": False, "reason": "no_url"}
+
+    final_html, changed, first_asin = await format_message_html(cleaned_text)
+    if not changed:
+        return {"ok": False, "reason": "no_amazon_link"}
+
+    if not CHANNEL_ID:
+        return {"ok": False, "reason": "channel_id_missing", "html": final_html}
+
+    keyboard = build_reaction_keyboard(0, 0, 0)
+    posted_with_photo = False
+    fallback_note = ""
+
+    if photo_file_id:
+        await bot.send_photo(
+            chat_id=CHANNEL_ID,
+            photo=photo_file_id,
+            caption=final_html,
+            parse_mode=ParseMode.HTML,
+            reply_markup=keyboard,
+        )
+        posted_with_photo = True
+    elif video_file_id:
+        await bot.send_video(
+            chat_id=CHANNEL_ID,
+            video=video_file_id,
+            caption=final_html,
+            parse_mode=ParseMode.HTML,
+            reply_markup=keyboard,
+        )
+    else:
+        if skip_auto_photo:
+            fallback_note = " (text only: #nophoto)"
+        elif not first_asin:
+            fallback_note = " (text only: no single product ASIN)"
+        elif len(final_html) > 1000:
+            fallback_note = " (text only: caption over 1000 chars)"
+        else:
+            image_bytes, status = await fetch_amazon_product_image_bytes(first_asin)
+            if image_bytes:
+                try:
+                    await bot.send_photo(
+                        chat_id=CHANNEL_ID,
+                        photo=image_bytes,
+                        caption=final_html,
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=keyboard,
+                    )
+                    posted_with_photo = True
+                except Exception as photo_err:
+                    fallback_note = f" (text only: {photo_err})"
+            else:
+                fallback_note = f" (text only: {status})"
+
+        if not posted_with_photo:
+            await bot.send_message(
+                chat_id=CHANNEL_ID,
+                text=final_html,
+                parse_mode=ParseMode.HTML,
+                link_preview_options=NO_PREVIEW,
+                reply_markup=keyboard,
+            )
+
+    return {
+        "ok": True,
+        "posted_with_photo": posted_with_photo,
+        "fallback_note": fallback_note,
+        "html": final_html,
+        "asin": first_asin,
+    }
+
+
+def is_duplicate_whatsapp(text: str) -> bool:
+    now = time.time()
+    expired = [k for k, ts in RECENT_WA_POSTS.items() if now - ts > DEDUP_TTL_SECONDS]
+    for k in expired:
+        RECENT_WA_POSTS.pop(k, None)
+
+    digest = hashlib.sha256(text.strip().encode("utf-8")).hexdigest()
+    if digest in RECENT_WA_POSTS:
+        return True
+    RECENT_WA_POSTS[digest] = now
+    return False
+
+
 async def handle_vote(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     if not query or not query.data:
@@ -399,145 +497,101 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not text:
         return
 
-    skip_auto_photo = bool(re.search(r"(?i)#nophoto\b", text))
-    text_no_flags = re.sub(r"(?i)\s*#nophoto\b", "", text)
-
-    cleaned_text = clean_competitor_tags(text_no_flags)
-    if not URL_REGEX.search(cleaned_text):
+    if not URL_REGEX.search(clean_competitor_tags(re.sub(r"(?i)\s*#nophoto\b", "", text))):
         return
 
-    final_html, changed, first_asin = await format_message_html(cleaned_text)
-    if not changed:
+    try:
+        result = await publish_converted_deal(
+            context.bot,
+            text,
+            photo_file_id=message.photo[-1].file_id if message.photo else None,
+            video_file_id=message.video.file_id if message.video else None,
+        )
+    except Exception as e:
         await message.reply_text(
-            "ℹ️ Could not resolve an Amazon product link from that URL (the shortener may have blocked server access or points to another store)."
+            f"⚠️ Link converted, but could not post to {CHANNEL_ID}.\n"
+            f"Reason: {e}\n\n"
+            "Check that your bot is added as an Admin in your channel with 'Post Messages' turned ON."
         )
         return
 
-    keyboard = build_reaction_keyboard(0, 0, 0)
-
-    if CHANNEL_ID:
-        try:
-            posted_with_photo = False
-            fallback_note = ""
-
-            if message.photo:
-                await context.bot.send_photo(
-                    chat_id=CHANNEL_ID,
-                    photo=message.photo[-1].file_id,
-                    caption=final_html,
-                    parse_mode=ParseMode.HTML,
-                    reply_markup=keyboard,
-                )
-                posted_with_photo = True
-            elif message.video:
-                await context.bot.send_video(
-                    chat_id=CHANNEL_ID,
-                    video=message.video.file_id,
-                    caption=final_html,
-                    parse_mode=ParseMode.HTML,
-                    reply_markup=keyboard,
-                )
-            else:
-                if skip_auto_photo:
-                    fallback_note = " (text only: #nophoto)"
-                elif not first_asin:
-                    fallback_note = " (text only: no single product ASIN)"
-                elif len(final_html) > 1000:
-                    fallback_note = " (text only: caption over 1000 chars)"
-                else:
-                    image_bytes, status = await fetch_amazon_product_image_bytes(first_asin)
-                    if image_bytes:
-                        try:
-                            await context.bot.send_photo(
-                                chat_id=CHANNEL_ID,
-                                photo=image_bytes,
-                                caption=final_html,
-                                parse_mode=ParseMode.HTML,
-                                reply_markup=keyboard,
-                            )
-                            posted_with_photo = True
-                        except Exception as photo_err:
-                            fallback_note = f" (text only: {photo_err})"
-                    else:
-                        fallback_note = f" (text only: {status})"
-
-                if not posted_with_photo:
-                    await context.bot.send_message(
-                        chat_id=CHANNEL_ID,
-                        text=final_html,
-                        parse_mode=ParseMode.HTML,
-                        link_preview_options=NO_PREVIEW,
-                        reply_markup=keyboard,
-                    )
-
-            status_label = "with photo " if posted_with_photo else ""
+    if not result.get("ok"):
+        if result.get("reason") == "no_amazon_link":
             await message.reply_text(
-                f"✅ Posted {status_label}to {html.escape(CHANNEL_ID)}!{html.escape(fallback_note)}\n\n{final_html}",
+                "ℹ️ Could not resolve an Amazon product link from that URL (the shortener may have blocked server access or points to another store)."
+            )
+        elif result.get("reason") == "channel_id_missing":
+            await message.reply_text(
+                result["html"],
                 parse_mode=ParseMode.HTML,
                 link_preview_options=NO_PREVIEW,
+                reply_markup=build_reaction_keyboard(0, 0, 0),
             )
-        except Exception as e:
-            await message.reply_text(
-                f"⚠️ Link converted, but could not post to {CHANNEL_ID}.\n"
-                f"Reason: {e}\n\n"
-                "Check that your bot is added as an Admin in your channel with 'Post Messages' turned ON."
-            )
-    else:
-        await message.reply_text(
-            final_html,
-            parse_mode=ParseMode.HTML,
-            link_preview_options=NO_PREVIEW,
-            reply_markup=keyboard,
-        )
+        return
 
-
-def main():
-    print("Starting bot script...", flush=True)
-
-    if not BOT_TOKEN:
-        print("ERROR: BOT_TOKEN is missing in Render Environment Variables.", flush=True)
-        sys.exit(1)
-    if not AFFILIATE_TAG:
-        print("ERROR: AFFILIATE_TAG is missing in Render Environment Variables.", flush=True)
-        sys.exit(1)
-
-    app = ApplicationBuilder().token(BOT_TOKEN).build()
-    app.add_handler(CallbackQueryHandler(handle_vote, pattern=r"^vote:"))
-    app.add_handler(
-        MessageHandler(
-            (filters.TEXT | filters.CAPTION) & ~filters.COMMAND,
-            handle_message,
-        )
+    status_label = "with photo " if result.get("posted_with_photo") else ""
+    fallback_note = result.get("fallback_note", "")
+    await message.reply_text(
+        f"✅ Posted {status_label}to {html.escape(CHANNEL_ID)}!{html.escape(fallback_note)}\n\n{result['html']}",
+        parse_mode=ParseMode.HTML,
+        link_preview_options=NO_PREVIEW,
     )
 
-    render_url = os.environ.get("RENDER_EXTERNAL_URL", "").strip()
 
-    if render_url:
-        port = int(os.environ.get("PORT", 10000))
-        webhook_url = f"{render_url.rstrip('/')}/webhook"
-        print(f"Starting webhook on port {port} ({webhook_url})", flush=True)
-        app.run_webhook(
-            listen="0.0.0.0",
-            port=port,
-            url_path="webhook",
-            webhook_url=webhook_url,
-            secret_token=WEBHOOK_SECRET,
-            allowed_updates=Update.ALL_TYPES,
-            drop_pending_updates=True,
-        )
-    else:
-        print("Starting in polling mode...", flush=True)
-        app.run_polling(
-            allowed_updates=Update.ALL_TYPES,
-            drop_pending_updates=True,
-        )
+class HealthHandler(tornado.web.RequestHandler):
+    def get(self):
+        self.set_status(200)
+        self.write("OK")
 
 
-if __name__ == "__main__":
-    try:
-        main()
-    except Exception:
-        traceback.print_exc()
-        sys.stdout.flush()
-        sys.stderr.flush()
-        sys.exit(1)
+class TelegramWebhookHandler(tornado.web.RequestHandler):
+    def initialize(self, ptb_app, secret_token: str):
+        self.ptb_app = ptb_app
+        self.secret_token = secret_token
+
+    async def post(self):
+        incoming_secret = self.request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+        if self.secret_token and incoming_secret != self.secret_token:
+            self.set_status(403)
+            self.write("Forbidden")
+            return
+
+        try:
+            data = json.loads(self.request.body.decode("utf-8"))
+            update = Update.de_json(data, self.ptb_app.bot)
+            await self.ptb_app.process_update(update)
+            self.set_status(200)
+            self.write("OK")
+        except Exception:
+            traceback.print_exc()
+            sys.stdout.flush()
+            self.set_status(500)
+            self.write("Error")
+
+
+class WhatsAppWebhookHandler(tornado.web.RequestHandler):
+    def initialize(self, ptb_app):
+        self.ptb_app = ptb_app
+
+    def _get_json_body(self) -> dict:
+        if not self.request.body:
+            return {}
+        try:
+            parsed = json.loads(self.request.body.decode("utf-8"))
+            return parsed if isinstance(parsed, dict) else {}
+        except Exception:
+            return {}
+
+    def _param(self, name: str, json_data: dict) -> str:
+        val = self.get_argument(name, default=None)
+        if val is not None:
+            return str(val).strip()
+        if name in json_data and json_data[name] is not None:
+            return str(json_data[name]).strip()
+        return ""
+
+    async def _handle_whatsapp(self):
+        json_data = self._get_json_body()
+        secret = self._param("secret", json_data) or self.request.headers.get("X-Webhook-Secret", "").strip()
+
+        if WEBHO
