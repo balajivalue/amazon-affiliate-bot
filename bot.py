@@ -150,7 +150,7 @@ ADMIN_IDS = {int(x.strip()) for x in RAW_ADMIN_IDS.split(",") if x.strip().isdig
 USER_COOLDOWN_SECONDS = max(0.0, float(os.environ.get("USER_COOLDOWN_SECONDS", "3").strip() or "3"))
 MAX_LINKS_PER_MESSAGE = max(1, min(10, int(os.environ.get("MAX_LINKS_PER_MESSAGE", "5").strip() or "5")))
 CACHE_TTL_SECONDS = max(60, int(float(os.environ.get("CACHE_TTL_MINUTES", "30").strip() or "30") * 60))
-BOT_FOOTER = os.environ.get("BOT_FOOTER", "").strip()
+BOT_FOOTER = os.environ.get("BOT_FOOTER", "Thanks for your support!").strip()
 
 ADMIN_ALERT_COOLDOWN = 1800
 TOKEN_ERROR_CODES = ("missing_earnkaro_token", "earnkaro_http_401", "earnkaro_http_403", "earnkaro_auth_rejected")
@@ -834,11 +834,8 @@ async def notify_admins_throttled(bot, alert_key: str, text: str):
 
 
 def build_customer_reply(results: list, failed_count: int, truncated_count: int):
-    """Build transparent #ad reply HTML and inline Tap-to-Open buttons for converted links."""
-    has_amazon = any(store == "Amazon" for _, store in results)
-    has_other = any(store != "Amazon" for _, store in results)
-
-    lines = ["#ad (paid link)", ""]
+    """Build concise reply HTML and inline Tap-to-Open buttons for converted links."""
+    lines = []
     buttons = []
     single = len(results) == 1
 
@@ -851,10 +848,6 @@ def build_customer_reply(results: list, failed_count: int, truncated_count: int)
         buttons.append([InlineKeyboardButton(btn_label[:60], url=converted_url)])
 
     notes = []
-    if has_amazon:
-        notes.append("As an Amazon Associate I earn from qualifying purchases.")
-    if has_other:
-        notes.append("Complete checkout soon after opening non-Amazon links so tracking works properly.")
     if failed_count:
         plural = "link" if failed_count == 1 else "links"
         notes.append(f"{failed_count} {plural} couldn't be converted and were skipped.")
@@ -864,14 +857,15 @@ def build_customer_reply(results: list, failed_count: int, truncated_count: int)
     if notes:
         lines.append(f"<i>{html.escape(' '.join(notes))}</i>")
     if BOT_FOOTER:
-        lines.append("")
+        if notes:
+            lines.append("")
         lines.append(html.escape(BOT_FOOTER))
 
     reply_html = "\n".join(lines).strip()
 
     # Fallback if several ultra-long URLs push past Telegram's 4096-character limit
     if len(reply_html) > 3950:
-        compact_lines = ["#ad (paid link)", "", "Here are your converted links — tap a button below to open:"]
+        compact_lines = ["Here are your converted links — tap a button below to open:"]
         if notes:
             compact_lines.extend(["", f"<i>{html.escape(' '.join(notes))}</i>"])
         if BOT_FOOTER:
