@@ -834,7 +834,7 @@ async def notify_admins_throttled(bot, alert_key: str, text: str):
 
 
 def build_customer_reply(results: list, failed_count: int, truncated_count: int):
-    """Build concise reply HTML and inline Tap-to-Open buttons for converted links."""
+    """Build concise reply HTML and inline Go to Product buttons for converted links."""
     lines = []
     buttons = []
     single = len(results) == 1
@@ -845,7 +845,7 @@ def build_customer_reply(results: list, failed_count: int, truncated_count: int)
         lines.append("")
         lines.append(html.escape(converted_url))
         lines.append("")
-        btn_label = f"🛒 Open on {store}" if single else f"🛒 Open #{idx} · {store}"
+        btn_label = "🛒 Go to Product" if single else f"🛒 Go to Product #{idx}"
         buttons.append([InlineKeyboardButton(btn_label[:60], url=converted_url)])
 
     notes = []
