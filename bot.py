@@ -842,6 +842,7 @@ def build_customer_reply(results: list, failed_count: int, truncated_count: int)
     for idx, (converted_url, store) in enumerate(results, 1):
         heading = html.escape(store) if single else f"{idx}. {html.escape(store)}"
         lines.append(f"<b>{heading}</b>")
+        lines.append("")
         lines.append(html.escape(converted_url))
         lines.append("")
         btn_label = f"🛒 Open on {store}" if single else f"🛒 Open #{idx} · {store}"
