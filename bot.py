@@ -1,4 +1,5 @@
 import asyncio
+from datetime import datetime, timedelta, timezone
 import html
 import ipaddress
 import json
@@ -151,6 +152,12 @@ USER_COOLDOWN_SECONDS = max(0.0, float(os.environ.get("USER_COOLDOWN_SECONDS", "
 MAX_LINKS_PER_MESSAGE = max(1, min(10, int(os.environ.get("MAX_LINKS_PER_MESSAGE", "5").strip() or "5")))
 CACHE_TTL_SECONDS = max(60, int(float(os.environ.get("CACHE_TTL_MINUTES", "30").strip() or "30") * 60))
 BOT_FOOTER = os.environ.get("BOT_FOOTER", "Thanks for your support!").strip()
+
+# Optional conversion activity logging (silent Telegram message to LOG_CHAT_ID or ADMIN_IDS)
+LOG_CHAT_ID_RAW = os.environ.get("LOG_CHAT_ID", "").strip()
+ENABLE_CONVERSION_LOGS = os.environ.get("ENABLE_CONVERSION_LOGS", "1").strip().lower() not in ("0", "false", "no", "off")
+LOG_ADMIN_TESTS = os.environ.get("LOG_ADMIN_TESTS", "1").strip().lower() not in ("0", "false", "no", "off")
+IST = timezone(timedelta(hours=5, minutes=30))
 
 ADMIN_ALERT_COOLDOWN = 1800
 TOKEN_ERROR_CODES = ("missing_earnkaro_token", "earnkaro_http_401", "earnkaro_http_403", "earnkaro_auth_rejected")
@@ -833,6 +840,76 @@ async def notify_admins_throttled(bot, alert_key: str, text: str):
             print(f"[ADMIN ALERT WARN] {admin_id}: {e}", flush=True)
 
 
+def _get_log_targets() -> list:
+    if not ENABLE_CONVERSION_LOGS:
+        return []
+    if LOG_CHAT_ID_RAW:
+        if LOG_CHAT_ID_RAW.lstrip("-").isdigit():
+            return [int(LOG_CHAT_ID_RAW)]
+        return [LOG_CHAT_ID_RAW]
+    return sorted(ADMIN_IDS)
+
+
+def _format_user_label(user, fallback_chat_id: int):
+    if not user:
+        return f"Unknown (ID: {fallback_chat_id})", f"unknown ({fallback_chat_id})"
+    full_name = " ".join(
+        p for p in (getattr(user, "first_name", "") or "", getattr(user, "last_name", "") or "") if p
+    ).strip() or "No Name"
+    username = (getattr(user, "username", "") or "").strip().lstrip("@")
+    uid = getattr(user, "id", fallback_chat_id)
+    uname_html = f"@{html.escape(username)}" if username else "no username"
+    uname_plain = f"@{username}" if username else "no username"
+    user_html = f'<a href="tg://user?id={uid}">{html.escape(full_name)}</a> ({uname_html} | ID: <code>{uid}</code>)'
+    user_plain = f"{full_name} ({uname_plain} | ID: {uid})"
+    return user_html, user_plain
+
+
+async def log_conversion_event(bot, user, chat_id: int, conversions: list, failed_count: int = 0):
+    """Send a silent Telegram log (and console log) showing who converted which links."""
+    ts_ist = datetime.now(IST).strftime("%d %b %Y, %I:%M %p IST")
+    user_html, user_plain = _format_user_label(user, chat_id)
+
+    plain_items = [f"{store}: {orig} -> {conv}" for orig, conv, store in conversions]
+    print(f"[CONV] {ts_ist} | {user_plain} | {' ; '.join(plain_items)} | skipped={failed_count}", flush=True)
+
+    targets = _get_log_targets()
+    if not targets:
+        return
+
+    lines = [
+        "📊 <b>Link Converted</b>",
+        f"<b>User:</b> {user_html}",
+        f"<b>Time:</b> {ts_ist}",
+        "",
+    ]
+    for idx, (orig_url, conv_url, store) in enumerate(conversions, 1):
+        prefix = f"{idx}. " if len(conversions) > 1 else ""
+        lines.append(f"<b>{prefix}{html.escape(store)}</b>")
+        lines.append(f"From: {html.escape(orig_url)}")
+        lines.append(f"To: {html.escape(conv_url)}")
+        lines.append("")
+    if failed_count:
+        plural = "link" if failed_count == 1 else "links"
+        lines.append(f"<i>({failed_count} {plural} skipped / failed)</i>")
+
+    log_html = "\n".join(lines).strip()
+    if len(log_html) > 4000:
+        log_html = log_html[:3950].rsplit("\n", 1)[0] + "\n…(truncated)"
+
+    for target in targets:
+        try:
+            await bot.send_message(
+                chat_id=target,
+                text=log_html,
+                parse_mode=ParseMode.HTML,
+                disable_notification=True,
+                link_preview_options=NO_PREVIEW,
+            )
+        except Exception as e:
+            print(f"[CONV LOG WARN] target={target}: {type(e).__name__}: {e}", flush=True)
+
+
 def build_customer_reply(results: list, failed_count: int, truncated_count: int):
     """Build concise reply HTML and inline Go to Product buttons for converted links."""
     lines = []
@@ -935,6 +1012,7 @@ async def handle_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"- Conversions: {STATS['ok']} ok | {STATS['failed']} failed | {STATS['cache_hits']} cache hits",
         f"- Last fail: {STATS['last_fail']}",
         f"- ADMIN_IDS: {sorted(ADMIN_IDS)}",
+        f"- Conversion logs: {'ON' if (ENABLE_CONVERSION_LOGS and _get_log_targets()) else 'OFF'} -> {_get_log_targets() or 'console only'} (log admin: {'yes' if LOG_ADMIN_TESTS else 'no'})",
     ]
     await message.reply_text("\n".join(lines), link_preview_options=NO_PREVIEW)
 
@@ -978,6 +1056,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     truncated_count = max(0, len(urls) - len(candidate_urls))
 
     results = []
+    log_entries = []
     seen_converted = set()
     errors = []
     social_only = True
@@ -993,6 +1072,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if norm_conv not in seen_converted:
                 seen_converted.add(norm_conv)
                 results.append((converted, store))
+                log_entries.append((u, converted, store))
                 STATS["ok"] += 1
         else:
             failed_count += 1
@@ -1028,6 +1108,15 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         link_preview_options=NO_PREVIEW,
         reply_markup=keyboard,
     )
+
+    if log_entries and (not is_admin or LOG_ADMIN_TESTS):
+        await log_conversion_event(
+            context.bot,
+            message.from_user,
+            message.chat_id,
+            log_entries,
+            failed_count=failed_count,
+        )
 
 
 class HealthHandler(tornado.web.RequestHandler):
