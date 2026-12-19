@@ -1,40 +1,39 @@
 import asyncio
-import hashlib
 import html
+import ipaddress
 import json
 import os
 import re
+import socket
 import sys
 import time
 import traceback
-from urllib.parse import urlparse, parse_qs, urlencode, urlunparse, unquote
+from urllib.parse import parse_qs, unquote, urlencode, urlparse, urlunparse
 
 import httpx
 import tornado.web
-from telegram import Update, LinkPreviewOptions, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.constants import ParseMode
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Update
+from telegram.constants import ChatAction, ParseMode
 from telegram.ext import (
     ApplicationBuilder,
     CommandHandler,
-    MessageHandler,
-    CallbackQueryHandler,
-    filters,
     ContextTypes,
+    MessageHandler,
+    filters,
 )
 
 URL_REGEX = re.compile(
-    r"(?:https?://|www\.|(?:amzn|amazn|fktr|fkrt|myntr|myntra|ajiio|bitli|spoo|ekaro|extp|clnk|wishlink|cutt|bit)\.[a-z]{2,}/)\S+",
-    re.IGNORECASE,
-)
-ASIN_REGEX = re.compile(
-    r"(?:amazon\.[a-z.]+|amzn\.in)/(?:[^?\s]+/)?(?:dp|gp/product|gp/aw/d|gp/offer-listing|product-reviews|exec/obidos/ASIN|product|d)/([A-Z0-9]{10})(?=[/?#]|$)",
+    r"(?:https?://|www\.|(?:amzn|amazn|fktr|fkrt|myntr|myntra|ajiio|bitli|spoo|ekaro|extp|clnk|wishlink|cutt|bit)\.[a-z]{2,}/|(?:amazon|flipkart|shopsy|ajio|meesho|nykaa|croma|tatacliq|jiomart|snapdeal|firstcry)\.[a-z.]{2,}/)\S+",
     re.IGNORECASE,
 )
 GENERIC_ASIN_PATH_REGEX = re.compile(
     r"/(?:dp|gp/product|gp/aw/d|gp/offer-listing|exec/obidos/ASIN|product|d)/([A-Z0-9]{10})(?:[/?#]|$)",
     re.IGNORECASE,
 )
-MYNTRA_ID_REGEX = re.compile(r"/(?:(\d{6,10})/buy|(?:product|reviews|p)/(\d{6,10})|(\d{6,10})/?$)", re.IGNORECASE)
+MYNTRA_ID_REGEX = re.compile(
+    r"/(?:(\d{6,10})/buy|(?:product|reviews|p)/(\d{6,10})|(\d{6,10})/?$)",
+    re.IGNORECASE,
+)
 EMBEDDED_TARGET_REGEX = re.compile(
     r"https?://(?:www\.|m\.)?(?:myntra\.com|amazon\.in|amzn\.in|flipkart\.com|shopsy\.in|ajio\.com|meesho\.com|nykaa\.com|nykaafashion\.com|croma\.com|tatacliq\.com|jiomart\.com|reliancedigital\.in|snapdeal\.com|firstcry\.com)[^\s\"'<>\\]+",
     re.IGNORECASE,
@@ -79,24 +78,6 @@ JS_REDIRECT_REGEX = re.compile(
     re.IGNORECASE,
 )
 
-IMAGE_PATTERNS = (
-    re.compile(r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\'](https://[^"\']+)["\']', re.IGNORECASE),
-    re.compile(r'<meta[^>]+content=["\'](https://[^"\']+)["\'][^>]+property=["\']og:image["\']', re.IGNORECASE),
-    re.compile(r'"hiRes"\s*:\s*"(https://m\.media-amazon\.com/images/I/[^"]+\.(?:jpg|jpeg|png|webp))"', re.IGNORECASE),
-    re.compile(r'data-old-hires="(https://m\.media-amazon\.com/images/I/[^"]+\.(?:jpg|jpeg|png|webp))"', re.IGNORECASE),
-)
-BAD_IMAGE_TERMS = ("sprite", "logo", "icon", "pixel", "captcha", "amazon-avatars", ".gif")
-
-COMPETITOR_TG_LINK_REGEX = re.compile(r"https?://(?:www\.)?(?:t\.me|telegram\.me)/\S+", re.IGNORECASE)
-# Preserves price tags & times (@200, @1499/-, @Rs299, @INR499, @10am) while stripping competitor handles
-MENTION_REGEX = re.compile(r"(?<!\w)@(?!(?:rs|inr)\d+\b)([A-Za-z][A-Za-z0-9_]{3,})", re.IGNORECASE)
-ALLOWED_HANDLES = {"balajivaluezone", "shreebalaji1"}
-EMPTY_PROMO_LINE_REGEX = re.compile(
-    r"(?im)^[\s👉👇🔗📢✅🔥💥•\-|:;]*"
-    r"(?:join(?:\s+us|\s+now|\s+here|\s+channel)?|follow(?:\s+us)?|subscribe|channel|telegram|via|credit|shared\s+by)"
-    r"[\s:;\-👉👇🔗📢•|]*$"
-)
-
 BLOAT_PREFIXES = ("pf_rd_", "pd_rd_", "utm_", "hv", "gad_", "mk_", "aff")
 AMAZON_BLOAT_KEYS = {
     "ref", "ref_", "qid", "sr", "crid", "sprefix", "dib", "dib_tag", "content-id",
@@ -137,10 +118,6 @@ HEADER_POOL = (
         "Accept-Language": "en-IN,en;q=0.9",
     },
 )
-SOCIAL_USER_AGENTS = (
-    "WhatsApp/2.24.18.78 A",
-    "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
-)
 NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
@@ -157,48 +134,38 @@ WEBHOOK_SECRET = re.sub(r"[^A-Za-z0-9_-]", "", RAW_SECRET) or "myaffiliatebot202
 RAW_ADMIN_IDS = os.environ.get("ADMIN_ID", "").strip()
 ADMIN_IDS = {int(x.strip()) for x in RAW_ADMIN_IDS.split(",") if x.strip().isdigit()}
 
-USER_VOTES = {}
-RECENT_WA_POSTS = {}
-DEDUP_TTL_SECONDS = 900
+USER_COOLDOWN_SECONDS = max(0.0, float(os.environ.get("USER_COOLDOWN_SECONDS", "3").strip() or "3"))
+MAX_LINKS_PER_MESSAGE = max(1, min(10, int(os.environ.get("MAX_LINKS_PER_MESSAGE", "5").strip() or "5")))
+CACHE_TTL_SECONDS = max(60, int(float(os.environ.get("CACHE_TTL_MINUTES", "30").strip() or "30") * 60))
+BOT_FOOTER = os.environ.get("BOT_FOOTER", "").strip()
 
+ADMIN_ALERT_COOLDOWN = 1800
+TOKEN_ERROR_CODES = ("missing_earnkaro_token", "earnkaro_http_401", "earnkaro_http_403", "earnkaro_auth_rejected")
 
-def normalize_channel_id(raw: str) -> str:
-    raw = re.sub(r"^(https?://)?(www\.)?t\.me/", "", raw.strip(), flags=re.IGNORECASE).strip("/")
-    if not raw:
-        return ""
-    return raw if (raw.startswith("@") or raw.lstrip("-").isdigit()) else f"@{raw}"
-
-
-CHANNEL_ID = normalize_channel_id(os.environ.get("CHANNEL_ID", ""))
-
-
-def build_reaction_keyboard(c0: int = 0, c1: int = 0, c2: int = 0) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[
-        InlineKeyboardButton(f"🔥 Loot ({c0})", callback_data=f"vote:0:{c0}:{c1}:{c2}"),
-        InlineKeyboardButton(f"👎 Costly ({c1})", callback_data=f"vote:1:{c0}:{c1}:{c2}"),
-        InlineKeyboardButton(f"❌ Over ({c2})", callback_data=f"vote:2:{c0}:{c1}:{c2}"),
-    ]])
+# In-memory state
+USER_LAST_REQUEST = {}
+CONVERT_CACHE = {}
+LAST_ADMIN_ALERT = {}
+STATS = {"ok": 0, "failed": 0, "cache_hits": 0}
 
 
 def host_matches(host: str, domains) -> bool:
-    h = host.lower().strip(".")
+    h = (host or "").lower().strip(".")
     return any(h == d or h.endswith("." + d) for d in domains)
 
 
 def is_amazon_host(host: str) -> bool:
-    return bool(re.search(r"(?:^|\.)amazon\.[a-z.]+$", host.lower()))
+    return bool(re.search(r"(?:^|\.)amazon\.[a-z.]+$", (host or "").lower()))
 
 
 def is_skip_url(url: str) -> bool:
-    host = urlparse(url).netloc.lower()
+    host = (urlparse(url).hostname or "").lower()
     return host_matches(host, SKIP_CONVERSION_DOMAINS)
 
 
-def clean_matched_url(raw_url: str):
-    trimmed = raw_url.rstrip(".,;:!?)\"'>]")
-    suffix = raw_url[len(trimmed):]
-    normalized = trimmed if trimmed.lower().startswith(("http://", "https://")) else f"https://{trimmed}"
-    return normalized, suffix
+def clean_matched_url(raw_url: str) -> str:
+    trimmed = raw_url.strip().rstrip(".,;:!?)\"'>]")
+    return trimmed if trimmed.lower().startswith(("http://", "https://")) else f"https://{trimmed}"
 
 
 def safe_multi_unquote(val: str) -> str:
@@ -211,40 +178,76 @@ def safe_multi_unquote(val: str) -> str:
     return cur
 
 
-def clean_competitor_tags(text: str) -> str:
-    cleaned = COMPETITOR_TG_LINK_REGEX.sub(
-        lambda m: m.group(0) if "balajivaluezone" in m.group(0).lower() else "", text
+def _is_disallowed_ip(ip_str: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return True
+    return (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
     )
-    cleaned = MENTION_REGEX.sub(
-        lambda m: f"@{m.group(1)}" if m.group(1).lower() in ALLOWED_HANDLES else "", cleaned
-    )
-    cleaned = EMPTY_PROMO_LINE_REGEX.sub("", cleaned)
-    cleaned = re.sub(r"[ \t]+\n", "\n", cleaned)
-    return re.sub(r"\n{3,}", "\n\n", cleaned).strip()
 
 
-def attach_hidden_links(message, cleaned: str) -> str:
-    if not message:
-        return cleaned
-    extra_urls = []
-    for attr in ("entities", "caption_entities"):
-        for ent in getattr(message, attr, None) or []:
-            url = getattr(ent, "url", None)
-            if isinstance(url, str) and url.strip():
-                extra_urls.append(url.strip())
-    markup = getattr(message, "reply_markup", None)
-    for row in getattr(markup, "inline_keyboard", None) or []:
-        for btn in row:
-            url = getattr(btn, "url", None)
-            if isinstance(url, str) and url.strip():
-                extra_urls.append(url.strip())
-    for u in extra_urls:
-        low = u.lower()
-        if ("t.me/" in low or "telegram.me/" in low) and "balajivaluezone" not in low:
-            continue
-        if u not in cleaned:
-            cleaned = f"{cleaned}\n{u}".strip()
-    return cleaned
+async def is_safe_public_url(url: str) -> bool:
+    """Guard outbound link expansion against non-HTTP schemes, localhost, and private/metadata IPs."""
+    parsed = urlparse(url)
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host or "." not in host:
+        return False
+    if parsed.username or parsed.password:
+        return False
+    if host == "localhost" or host.endswith((".local", ".internal", ".localhost")):
+        return False
+    try:
+        ipaddress.ip_address(host)
+        return not _is_disallowed_ip(host)
+    except ValueError:
+        pass
+    try:
+        loop = asyncio.get_running_loop()
+        infos = await loop.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except Exception:
+        return False
+    if not infos:
+        return False
+    for info in infos:
+        addr = info[4][0]
+        if _is_disallowed_ip(addr):
+            return False
+    return True
+
+
+def extract_urls_from_message(message, raw_text: str) -> list:
+    """Extract unique HTTP(S)/shopping URLs from message text, hidden hyperlinks, and inline buttons."""
+    candidates = [clean_matched_url(m) for m in URL_REGEX.findall(raw_text or "")]
+    if message:
+        for attr in ("entities", "caption_entities"):
+            for ent in getattr(message, attr, None) or []:
+                url = getattr(ent, "url", None)
+                if isinstance(url, str) and url.strip():
+                    candidates.append(clean_matched_url(url))
+        markup = getattr(message, "reply_markup", None)
+        for row in getattr(markup, "inline_keyboard", None) or []:
+            for btn in row:
+                url = getattr(btn, "url", None)
+                if isinstance(url, str) and url.strip():
+                    candidates.append(clean_matched_url(url))
+
+    seen = set()
+    unique_urls = []
+    for u in candidates:
+        key = u.rstrip("/")
+        if key and key not in seen:
+            seen.add(key)
+            unique_urls.append(u)
+    return unique_urls
 
 
 def extract_asin(parsed):
@@ -265,7 +268,7 @@ def extract_asin(parsed):
 
 
 def detect_store(host: str):
-    h = host.lower()
+    h = (host or "").lower()
     if is_amazon_host(h) or host_matches(h, SHORT_AMAZON_DOMAINS):
         return "Amazon"
     if host_matches(h, ("flipkart.com",) + SHORT_FLIPKART_DOMAINS):
@@ -299,7 +302,7 @@ def detect_store(host: str):
 
 def is_canonical_store_product(url: str) -> bool:
     parsed = urlparse(url)
-    host = parsed.netloc.lower()
+    host = (parsed.hostname or "").lower()
     if is_amazon_host(host) and extract_asin(parsed):
         return True
     if host_matches(host, ("flipkart.com", "shopsy.in")) and (
@@ -315,7 +318,7 @@ def is_canonical_store_product(url: str) -> bool:
 
 def unwrap_query_redirect(url: str):
     parsed = urlparse(url)
-    host = parsed.netloc.lower().removeprefix("www.")
+    host = (parsed.hostname or "").lower().removeprefix("www.")
     qs_low = {k.lower(): v for k, v in parse_qs(parsed.query).items()}
     for k in WRAPPER_QUERY_KEYS:
         vals = qs_low.get(k)
@@ -323,7 +326,7 @@ def unwrap_query_redirect(url: str):
             continue
         candidate = safe_multi_unquote(vals[0])
         if candidate.lower().startswith(("http://", "https://")):
-            cand_host = urlparse(candidate).netloc.lower().removeprefix("www.")
+            cand_host = (urlparse(candidate).hostname or "").lower().removeprefix("www.")
             if cand_host and cand_host != host:
                 return candidate
         if candidate.lower().startswith("myntra://"):
@@ -373,6 +376,10 @@ async def expand_short_url(url: str) -> str:
                         return f"https://www.myntra.com/{sm.group(1)}/buy"
                     break
 
+                if not await is_safe_public_url(current):
+                    print(f"[EXPAND BLOCKED] Unsafe/private URL skipped: {current}", flush=True)
+                    break
+
                 headers = HEADER_POOL[header_idx % len(HEADER_POOL)]
                 response = await client.get(current, headers=headers)
                 if response.is_redirect:
@@ -406,7 +413,7 @@ async def expand_short_url(url: str) -> str:
                     continue
 
                 ctype = (response.headers.get("content-type") or "").lower()
-                host = urlparse(current).netloc.lower()
+                host = (urlparse(current).hostname or "").lower()
                 if (
                     response.status_code == 200
                     and ("text/html" in ctype or "text/plain" in ctype or not ctype)
@@ -433,7 +440,7 @@ async def expand_short_url(url: str) -> str:
 
 def clean_ek_target_url(url: str) -> str:
     parsed = urlparse(url)
-    host = parsed.netloc.lower()
+    host = (parsed.hostname or "").lower()
     if host.startswith(("dl.flipkart.com", "m.flipkart.com")):
         host = "www.flipkart.com"
     elif host in ("flipkart.com", "myntra.com", "ajio.com", "meesho.com", "shopsy.in"):
@@ -452,7 +459,7 @@ def clean_ek_target_url(url: str) -> str:
 def _extract_url_from_ek_response(data) -> str:
     if isinstance(data, str):
         m = URL_REGEX.search(data)
-        return clean_matched_url(m.group(0))[0] if m else ""
+        return clean_matched_url(m.group(0)) if m else ""
     if isinstance(data, dict):
         for key in ("data", "converted_url", "url", "link"):
             val = data.get(key)
@@ -480,6 +487,9 @@ async def convert_via_earnkaro(target_url: str):
             if isinstance(data, dict) and data.get("success") in (0, False, "0", "false"):
                 msg = str(data.get("data") or data.get("message") or data.get("error") or "rejected")[:120]
                 print(f"[EARNKARO] Rejected ({target_url}): {msg}", flush=True)
+                low_msg = msg.lower()
+                if any(tok in low_msg for tok in ("unauth", "invalid token", "token expired", "expired token")):
+                    return None, "earnkaro_auth_rejected"
                 return None, f"earnkaro_rejected:{msg}"
             out_url = _extract_url_from_ek_response(data)
             if not out_url:
@@ -493,20 +503,49 @@ async def convert_via_earnkaro(target_url: str):
         return None, f"earnkaro_error:{type(e).__name__}"
 
 
+def _prune_caches(now: float):
+    cutoff = now - CACHE_TTL_SECONDS
+    for k in [k for k, val in CONVERT_CACHE.items() if val[2] < cutoff]:
+        CONVERT_CACHE.pop(k, None)
+    if len(CONVERT_CACHE) > 2000:
+        for k in list(CONVERT_CACHE.keys())[:500]:
+            CONVERT_CACHE.pop(k, None)
+
+    cd_cutoff = now - max(60.0, USER_COOLDOWN_SECONDS * 4)
+    for k in [k for k, ts in USER_LAST_REQUEST.items() if ts < cd_cutoff]:
+        USER_LAST_REQUEST.pop(k, None)
+
+
+def _fallback_store_label(url: str) -> str:
+    host = (urlparse(url).hostname or "").lower().removeprefix("www.").removeprefix("m.")
+    return host or "Store"
+
+
 async def convert_any_store_url(url: str):
+    """Returns (converted_url, store_label, err_code)."""
     orig_url = url
     parsed = urlparse(url)
-    orig_host = parsed.netloc.lower()
+    orig_host = (parsed.hostname or "").lower()
 
     if is_skip_url(url):
-        return url, None, None, None, "skipped_social_link"
+        return url, None, "skipped_social_link"
+
+    cache_key = orig_url.rstrip("/")
+    now = time.monotonic()
+    cached = CONVERT_CACHE.get(cache_key)
+    if cached and (now - cached[2]) < CACHE_TTL_SECONDS:
+        STATS["cache_hits"] += 1
+        return cached[0], cached[1], None
 
     if host_matches(orig_host, ALL_SHORTENERS) or not is_canonical_store_product(url):
         expanded = await expand_short_url(url)
         if expanded:
             url = expanded
             parsed = urlparse(url)
-    host = parsed.netloc.lower()
+    host = (parsed.hostname or "").lower()
+
+    if is_skip_url(url):
+        return url, None, "skipped_social_link"
 
     store = detect_store(host) or detect_store(orig_host)
 
@@ -518,261 +557,260 @@ async def convert_any_store_url(url: str):
         asin = extract_asin(parsed)
         if asin:
             final_amz = f"https://{clean_host}/dp/{asin}?tag={AFFILIATE_TAG}"
-            return final_amz, "Amazon", asin, f"https://{clean_host}/dp/{asin}", None
-        clean_path = re.sub(r"/ref=[^/?#]*", "", parsed.path)
-        raw_query = parse_qs(parsed.query, keep_blank_values=True)
-        clean_query = {
-            k: v
-            for k, v in raw_query.items()
-            if k.lower() not in AMAZON_BLOAT_KEYS and not k.lower().startswith(BLOAT_PREFIXES)
-        }
-        clean_query["tag"] = [AFFILIATE_TAG]
-        final_amz = urlunparse(("https", clean_host, clean_path, "", urlencode(clean_query, doseq=True), ""))
-        return final_amz, "Amazon", None, final_amz, None
+        else:
+            clean_path = re.sub(r"/ref=[^/?#]*", "", parsed.path)
+            raw_query = parse_qs(parsed.query, keep_blank_values=True)
+            clean_query = {
+                k: v
+                for k, v in raw_query.items()
+                if k.lower() not in AMAZON_BLOAT_KEYS and not k.lower().startswith(BLOAT_PREFIXES)
+            }
+            clean_query["tag"] = [AFFILIATE_TAG]
+            final_amz = urlunparse(("https", clean_host, clean_path, "", urlencode(clean_query, doseq=True), ""))
+        CONVERT_CACHE[cache_key] = (final_amz, "Amazon", now)
+        return final_amz, "Amazon", None
 
-    # All non-Amazon store links (Flipkart, Shopsy, Myntra, Ajio, Meesho, Nykaa, Croma, or any EarnKaro-supported retailer)
+    # Short Amazon link failed to expand to amazon.* (avoid wasting an EarnKaro API call)
+    if host_matches(orig_host, SHORT_AMAZON_DOMAINS):
+        return orig_url, None, "amazon_expand_failed"
+
+    # Reject unsafe/private/invalid non-store URLs before calling EarnKaro
+    url_is_safe = await is_safe_public_url(url)
+    orig_is_safe = url_is_safe if orig_url == url else await is_safe_public_url(orig_url)
+    if not url_is_safe and not orig_is_safe:
+        return orig_url, None, "invalid_or_blocked_url"
+
+    # All non-Amazon store links via EarnKaro
     clean_target = clean_ek_target_url(url) if store else url
-    ek_link, err = await convert_via_earnkaro(clean_target)
+    ek_link, err = (None, "invalid_or_blocked_url")
+    if url_is_safe:
+        ek_link, err = await convert_via_earnkaro(clean_target)
     if (
         not ek_link
-        and err not in ("missing_earnkaro_token", "earnkaro_http_401", "earnkaro_http_403")
+        and orig_is_safe
+        and err not in TOKEN_ERROR_CODES
         and orig_url.rstrip("/") != clean_target.rstrip("/")
     ):
-        # Fallback: some shorteners convert better directly if the retailer blocked expansion
         ek_link, err2 = await convert_via_earnkaro(orig_url)
-        if not ek_link and err == "earnkaro_unconverted_url":
+        if not ek_link and err in ("earnkaro_unconverted_url", "invalid_or_blocked_url"):
             err = err2
 
     if ek_link:
-        preview_url = clean_target if is_canonical_store_product(clean_target) else None
-        return ek_link, (store or "Deal"), None, preview_url, None
+        label = store or _fallback_store_label(clean_target)
+        CONVERT_CACHE[cache_key] = (ek_link, label, now)
+        return ek_link, label, None
 
-    return orig_url, None, None, None, err
+    return orig_url, None, err
 
 
-async def fetch_product_image_bytes(asin: str = None, product_url: str = None):
-    target_url = f"https://www.amazon.in/dp/{asin}" if asin else product_url
-    if not target_url:
-        return None, "No product URL"
-    image_url = None
-    for ua in SOCIAL_USER_AGENTS:
+async def notify_admins_throttled(bot, alert_key: str, text: str):
+    if not ADMIN_IDS:
+        return
+    now = time.monotonic()
+    last_ts = LAST_ADMIN_ALERT.get(alert_key, 0.0)
+    if last_ts and (now - last_ts) < ADMIN_ALERT_COOLDOWN:
+        return
+    LAST_ADMIN_ALERT[alert_key] = now
+    for admin_id in ADMIN_IDS:
         try:
-            async with httpx.AsyncClient(
-                follow_redirects=True,
-                timeout=8.0,
-                headers={"User-Agent": ua, "Accept-Language": "en-IN,en;q=0.9"},
-            ) as client:
-                response = await client.get(target_url)
-                if response.status_code != 200 or "Type the characters you see in this image" in response.text:
-                    continue
-                for pattern in IMAGE_PATTERNS:
-                    match = pattern.search(response.text)
-                    if match:
-                        candidate = html.unescape(match.group(1)).replace("\\/", "/").strip()
-                        if candidate.startswith("https://") and not any(bad in candidate.lower() for bad in BAD_IMAGE_TERMS):
-                            image_url = candidate
-                            break
-                if image_url:
-                    break
-        except Exception:
-            continue
-    if not image_url:
-        return None, "Store blocked preview fetch"
-    try:
-        async with httpx.AsyncClient(
-            follow_redirects=True,
-            timeout=8.0,
-            headers={"User-Agent": SOCIAL_USER_AGENTS[0]},
-        ) as client:
-            img_resp = await client.get(image_url)
-            if img_resp.status_code == 200 and len(img_resp.content) > 3000:
-                return img_resp.content, "ok"
-    except Exception:
-        pass
-    return None, "Could not download image"
+            await bot.send_message(chat_id=admin_id, text=text, link_preview_options=NO_PREVIEW)
+        except Exception as e:
+            print(f"[ADMIN ALERT WARN] {admin_id}: {e}", flush=True)
 
 
-async def format_message_html(text: str):
-    parts, last_idx, changed = [], 0, False
-    first_asin, first_product_url, last_err = None, None, "no_supported_store_link"
-    for match in URL_REGEX.finditer(text):
-        parts.append(html.escape(text[last_idx:match.start()]))
-        raw_url = match.group(0)
-        clean_url, suffix = clean_matched_url(raw_url)
+def build_customer_reply(results: list, failed_count: int, truncated_count: int):
+    """Build transparent #ad reply HTML and inline Tap-to-Open buttons for converted links."""
+    has_amazon = any(store == "Amazon" for _, store in results)
+    has_other = any(store != "Amazon" for _, store in results)
 
-        if is_skip_url(clean_url):
-            parts.append(html.escape(raw_url))
-            last_idx = match.end()
-            continue
+    lines = ["#ad (paid link)", ""]
+    buttons = []
+    single = len(results) == 1
 
-        converted, store, asin, clean_target, err = await convert_any_store_url(clean_url)
-        if err:
-            last_err = err
-        if asin and not first_asin:
-            first_asin = asin
-        if clean_target and not first_product_url:
-            first_product_url = clean_target
+    for idx, (converted_url, store) in enumerate(results, 1):
+        heading = html.escape(store) if single else f"{idx}. {html.escape(store)}"
+        lines.append(f"<b>{heading}</b>")
+        lines.append(html.escape(converted_url))
+        lines.append("")
+        btn_label = f"🛒 Open on {store}" if single else f"🛒 Open #{idx} · {store}"
+        buttons.append([InlineKeyboardButton(btn_label[:60], url=converted_url)])
 
-        if store and converted and converted.rstrip("/") != clean_url.rstrip("/"):
-            changed = True
-            safe_href = html.escape(converted, quote=True)
-            if len(converted) > 65:
-                parts.append(f'<a href="{safe_href}">👉 Grab Deal on {html.escape(store)}</a>')
-            else:
-                parts.append(f'<a href="{safe_href}">{html.escape(converted)}</a>')
-        else:
-            parts.append(html.escape(raw_url[:-len(suffix)] if suffix else raw_url))
-        parts.append(html.escape(suffix))
-        last_idx = match.end()
+    notes = []
+    if has_amazon:
+        notes.append("As an Amazon Associate I earn from qualifying purchases.")
+    if has_other:
+        notes.append("Complete checkout soon after opening non-Amazon links so tracking works properly.")
+    if failed_count:
+        plural = "link" if failed_count == 1 else "links"
+        notes.append(f"{failed_count} {plural} couldn't be converted and were skipped.")
+    if truncated_count:
+        notes.append(f"Converted the first {MAX_LINKS_PER_MESSAGE} links (send the rest in another message).")
 
-    parts.append(html.escape(text[last_idx:]))
-    return "".join(parts), changed, first_asin, first_product_url, last_err
+    if notes:
+        lines.append(f"<i>{html.escape(' '.join(notes))}</i>")
+    if BOT_FOOTER:
+        lines.append("")
+        lines.append(html.escape(BOT_FOOTER))
+
+    reply_html = "\n".join(lines).strip()
+
+    # Fallback if several ultra-long URLs push past Telegram's 4096-character limit
+    if len(reply_html) > 3950:
+        compact_lines = ["#ad (paid link)", "", "Here are your converted links — tap a button below to open:"]
+        if notes:
+            compact_lines.extend(["", f"<i>{html.escape(' '.join(notes))}</i>"])
+        if BOT_FOOTER:
+            compact_lines.extend(["", html.escape(BOT_FOOTER)])
+        reply_html = "\n".join(compact_lines).strip()
+
+    return reply_html, InlineKeyboardMarkup(buttons)
 
 
-async def publish_converted_deal(bot, raw_text: str, photo_file_id: str = None, video_file_id: str = None):
-    skip_auto_photo = bool(re.search(r"(?i)#nophoto\b", raw_text))
-    cleaned_text = clean_competitor_tags(re.sub(r"(?i)\s*#nophoto\b", "", raw_text))
-    if not URL_REGEX.search(cleaned_text):
-        return {"ok": False, "reason": "no_url"}
-
-    final_html, changed, first_asin, first_product_url, last_err = await format_message_html(cleaned_text)
-    if not changed:
-        return {"ok": False, "reason": last_err}
-    if not CHANNEL_ID:
-        return {"ok": False, "reason": "channel_id_missing", "html": final_html}
-
-    keyboard = build_reaction_keyboard(0, 0, 0)
-    posted_with_photo, fallback_note = False, ""
-
-    if photo_file_id and len(final_html) <= 1024:
-        await bot.send_photo(
-            chat_id=CHANNEL_ID, photo=photo_file_id, caption=final_html,
-            parse_mode=ParseMode.HTML, reply_markup=keyboard,
+def friendly_error_message(errors: list, only_social: bool) -> str:
+    if only_social:
+        return (
+            "That looks like a Telegram, WhatsApp, or social media link. "
+            "Please send a shopping product link from Amazon, Flipkart, Myntra, Ajio, etc."
         )
-        posted_with_photo = True
-    elif video_file_id and len(final_html) <= 1024:
-        await bot.send_video(
-            chat_id=CHANNEL_ID, video=video_file_id, caption=final_html,
-            parse_mode=ParseMode.HTML, reply_markup=keyboard,
+    if any(e in TOKEN_ERROR_CODES for e in errors):
+        return (
+            "Sorry, conversion for this store is temporarily unavailable. "
+            "Please try again in a little while."
         )
-    else:
-        if not skip_auto_photo and (first_asin or first_product_url) and len(final_html) <= 1000:
-            image_bytes, status = await fetch_product_image_bytes(asin=first_asin, product_url=first_product_url)
-            if image_bytes:
-                try:
-                    await bot.send_photo(
-                        chat_id=CHANNEL_ID, photo=image_bytes, caption=final_html,
-                        parse_mode=ParseMode.HTML, reply_markup=keyboard,
-                    )
-                    posted_with_photo = True
-                except Exception as photo_err:
-                    fallback_note = f" (text only: {photo_err})"
-            else:
-                fallback_note = f" (text only: {status})"
-        if not posted_with_photo:
-            await bot.send_message(
-                chat_id=CHANNEL_ID, text=final_html, parse_mode=ParseMode.HTML,
-                link_preview_options=NO_PREVIEW, reply_markup=keyboard,
-            )
-
-    return {
-        "ok": True, "posted_with_photo": posted_with_photo,
-        "fallback_note": fallback_note, "html": final_html, "asin": first_asin,
-    }
+    if "amazon_expand_failed" in errors:
+        return (
+            "I couldn't open that shortened Amazon link right now. "
+            "Please send the full amazon.in product link instead."
+        )
+    return (
+        "Sorry, I couldn't convert that link. "
+        "Please make sure it's a direct product page link from a supported shopping app/site "
+        "(like Amazon, Flipkart, Myntra, Ajio, Meesho, Nykaa, or Croma)."
+    )
 
 
-def is_duplicate_whatsapp(text: str) -> bool:
-    now = time.time()
-    for k in [k for k, ts in RECENT_WA_POSTS.items() if now - ts > DEDUP_TTL_SECONDS]:
-        RECENT_WA_POSTS.pop(k, None)
-    digest = hashlib.sha256(text.strip().encode("utf-8")).hexdigest()
-    if digest in RECENT_WA_POSTS:
-        return True
-    RECENT_WA_POSTS[digest] = now
-    return False
+async def handle_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    message = update.message
+    if not message or message.chat.type != "private":
+        return
+    welcome = (
+        "Hi! Send me a product link from Amazon, Flipkart, Myntra, Ajio, Meesho, Nykaa, Croma, "
+        "or other supported shopping apps, and I'll reply with a ready-to-open link.\n\n"
+        "You can send up to "
+        f"{MAX_LINKS_PER_MESSAGE} links per message (or share straight from the shopping app).\n\n"
+        "Disclosure (#ad): Links returned by this bot are paid affiliate links. "
+        "As an Amazon Associate I earn from qualifying purchases."
+    )
+    await message.reply_text(welcome, link_preview_options=NO_PREVIEW)
 
 
 async def handle_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     message = update.message
     if not message or message.chat.type != "private":
         return
-    if ADMIN_IDS and (not message.from_user or message.from_user.id not in ADMIN_IDS):
+    if not ADMIN_IDS:
+        await message.reply_text("ADMIN_ID is not configured on Render.", link_preview_options=NO_PREVIEW)
+        return
+    if not message.from_user or message.from_user.id not in ADMIN_IDS:
         return
     ek_status = f"set ({len(EARNKARO_API_TOKEN)} chars)" if EARNKARO_API_TOKEN else "MISSING"
     lines = [
-        "Balaji Bot Status",
-        f"- CHANNEL_ID: {CHANNEL_ID or 'MISSING'}",
+        "Balaji Link Converter Status",
+        "- Mode: DM Link Converter (channel posting OFF)",
         f"- AFFILIATE_TAG: {AFFILIATE_TAG or 'MISSING'}",
         f"- EARNKARO_API_TOKEN: {ek_status}",
         f"- EARNKARO_CONVERTER_URL: {EARNKARO_CONVERTER_URL}",
-        f"- ADMIN_IDS: {sorted(ADMIN_IDS) if ADMIN_IDS else 'open (any DM)'}",
+        f"- Cooldown: {USER_COOLDOWN_SECONDS:.0f}s | Max links/msg: {MAX_LINKS_PER_MESSAGE}",
+        f"- Cache: {len(CONVERT_CACHE)} entries (TTL {CACHE_TTL_SECONDS // 60}m)",
+        f"- Conversions: {STATS['ok']} ok | {STATS['failed']} failed | {STATS['cache_hits']} cache hits",
+        f"- ADMIN_IDS: {sorted(ADMIN_IDS)}",
     ]
     await message.reply_text("\n".join(lines), link_preview_options=NO_PREVIEW)
-
-
-async def handle_vote(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    if not query or not query.data:
-        return
-    parts = query.data.split(":")
-    if len(parts) != 5 or parts[0] != "vote":
-        return
-    try:
-        choice, counts = int(parts[1]), [int(parts[2]), int(parts[3]), int(parts[4])]
-    except ValueError:
-        return
-    if choice not in (0, 1, 2):
-        return
-    msg, user = query.message, query.from_user
-    if msg and user:
-        if len(USER_VOTES) > 10000:
-            USER_VOTES.clear()
-        vote_key = (msg.chat_id, msg.message_id, user.id)
-        prev = USER_VOTES.get(vote_key)
-        if prev == choice:
-            await query.answer("You already voted for this!", show_alert=False)
-            return
-        if prev is not None:
-            counts[prev] = max(0, counts[prev] - 1)
-        counts[choice] += 1
-        USER_VOTES[vote_key] = choice
-    else:
-        counts[choice] += 1
-    try:
-        await query.edit_message_reply_markup(reply_markup=build_reaction_keyboard(*counts))
-    except Exception:
-        pass
-    await query.answer("Thanks for your feedback!", show_alert=False)
 
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     message = update.message
     if not message or message.chat.type != "private":
         return
-    if ADMIN_IDS and (not message.from_user or message.from_user.id not in ADMIN_IDS):
-        return
+
     raw_text = message.text or message.caption or ""
-    enriched = attach_hidden_links(message, raw_text)
-    if not enriched or not URL_REGEX.search(clean_competitor_tags(re.sub(r"(?i)\s*#nophoto\b", "", enriched))):
-        return
-    try:
-        result = await publish_converted_deal(
-            context.bot,
-            enriched,
-            photo_file_id=message.photo[-1].file_id if message.photo else None,
-            video_file_id=message.video.file_id if message.video else None,
+    urls = extract_urls_from_message(message, raw_text)
+    if not urls:
+        await message.reply_text(
+            "Send me a product link from Amazon, Flipkart, Myntra, Ajio, etc., and I'll convert it for you.",
+            link_preview_options=NO_PREVIEW,
         )
-    except Exception as e:
-        await message.reply_text(f"⚠️ Link converted, but could not post to {CHANNEL_ID}.\nReason: {e}")
         return
-    if not result.get("ok"):
-        await message.reply_text(f"ℹ️ Could not convert link ({result.get('reason')}).")
+
+    now = time.monotonic()
+    _prune_caches(now)
+    user_id = message.from_user.id if message.from_user else message.chat_id
+    is_admin = bool(ADMIN_IDS and message.from_user and message.from_user.id in ADMIN_IDS)
+
+    if not is_admin and USER_COOLDOWN_SECONDS > 0:
+        last_ts = USER_LAST_REQUEST.get(user_id, 0.0)
+        if last_ts and (now - last_ts) < USER_COOLDOWN_SECONDS:
+            wait_s = max(1, int(USER_COOLDOWN_SECONDS - (now - last_ts) + 0.99))
+            await message.reply_text(
+                f"Please wait {wait_s}s before sending another link.",
+                link_preview_options=NO_PREVIEW,
+            )
+            return
+    USER_LAST_REQUEST[user_id] = now
+
+    try:
+        await context.bot.send_chat_action(chat_id=message.chat_id, action=ChatAction.TYPING)
+    except Exception:
+        pass
+
+    candidate_urls = urls[:MAX_LINKS_PER_MESSAGE]
+    truncated_count = max(0, len(urls) - len(candidate_urls))
+
+    results = []
+    seen_converted = set()
+    errors = []
+    social_only = True
+    failed_count = 0
+
+    for u in candidate_urls:
+        converted, store, err = await convert_any_store_url(u)
+        if err == "skipped_social_link":
+            continue
+        social_only = False
+        if store and converted and not err:
+            norm_conv = converted.rstrip("/")
+            if norm_conv not in seen_converted:
+                seen_converted.add(norm_conv)
+                results.append((converted, store))
+                STATS["ok"] += 1
+        else:
+            failed_count += 1
+            STATS["failed"] += 1
+            if err:
+                errors.append(err)
+
+    if any(e in TOKEN_ERROR_CODES for e in errors):
+        first_tok_err = next(e for e in errors if e in TOKEN_ERROR_CODES)
+        await notify_admins_throttled(
+            context.bot,
+            "ek_auth",
+            f"⚠️ EarnKaro token/API alert in link-converter bot ({first_tok_err}). "
+            "Amazon links still work, but please check EARNKARO_API_TOKEN on Render.",
+        )
+
+    if not results:
+        await message.reply_text(
+            friendly_error_message(errors, only_social=social_only),
+            link_preview_options=NO_PREVIEW,
+        )
         return
-    status_label = "with photo " if result.get("posted_with_photo") else ""
+
+    reply_html, keyboard = build_customer_reply(results, failed_count, truncated_count)
     await message.reply_text(
-        f"✅ Posted {status_label}to {html.escape(CHANNEL_ID)}!{html.escape(result.get('fallback_note', ''))}\n\n{result['html']}",
+        reply_html,
         parse_mode=ParseMode.HTML,
         link_preview_options=NO_PREVIEW,
+        reply_markup=keyboard,
     )
 
 
@@ -804,76 +842,6 @@ class TelegramWebhookHandler(tornado.web.RequestHandler):
         self.write("OK")
 
 
-class WhatsAppWebhookHandler(tornado.web.RequestHandler):
-    def initialize(self, ptb_app):
-        self.ptb_app = ptb_app
-
-    def _param(self, name: str, json_data: dict) -> str:
-        val = self.get_argument(name, default=None)
-        if val is not None:
-            return str(val).strip()
-        return str(json_data[name]).strip() if (name in json_data and json_data[name] is not None) else ""
-
-    async def _handle_whatsapp(self):
-        raw_body = self.request.body.decode("utf-8", errors="ignore").strip() if self.request.body else ""
-        try:
-            json_data = json.loads(raw_body) if raw_body.startswith("{") else {}
-            if not isinstance(json_data, dict):
-                json_data = {}
-        except Exception:
-            json_data = {}
-
-        secret = self._param("secret", json_data) or self.request.headers.get("X-Webhook-Secret", "").strip()
-        self.set_header("Content-Type", "application/json")
-        if WEBHOOK_SECRET and secret != WEBHOOK_SECRET:
-            self.set_status(403)
-            self.write(json.dumps({"ok": False, "error": "Invalid secret"}))
-            return
-
-        raw_text = (
-            self._param("text", json_data)
-            or self._param("msg", json_data)
-            or self._param("message", json_data)
-            or (raw_body if raw_body and not raw_body.startswith("{") else "")
-        )
-        if not raw_text:
-            self.set_status(400)
-            self.write(json.dumps({"ok": False, "error": "Missing text"}))
-            return
-
-        if is_duplicate_whatsapp(raw_text):
-            self.set_status(200)
-            self.write(json.dumps({"ok": True, "status": "duplicate_skipped"}))
-            return
-
-        try:
-            result = await publish_converted_deal(self.ptb_app.bot, raw_text)
-            if result.get("ok"):
-                print(f"[WHATSAPP] Auto-posted to {CHANNEL_ID}", flush=True)
-                self.set_status(200)
-                self.write(json.dumps({
-                    "ok": True,
-                    "status": "posted",
-                    "asin": result.get("asin"),
-                    "with_photo": result.get("posted_with_photo"),
-                }))
-            else:
-                print(f"[WHATSAPP] Skipped: {result.get('reason')}", flush=True)
-                self.set_status(200)
-                self.write(json.dumps({"ok": True, "status": "skipped", "reason": result.get("reason")}))
-        except Exception as e:
-            traceback.print_exc()
-            sys.stdout.flush()
-            self.set_status(500)
-            self.write(json.dumps({"ok": False, "error": str(e)}))
-
-    async def get(self):
-        await self._handle_whatsapp()
-
-    async def post(self):
-        await self._handle_whatsapp()
-
-
 async def run_web_server(ptb_app, render_url: str, port: int):
     await ptb_app.initialize()
     await ptb_app.start()
@@ -881,20 +849,19 @@ async def run_web_server(ptb_app, render_url: str, port: int):
     await ptb_app.bot.set_webhook(
         url=webhook_url,
         secret_token=WEBHOOK_SECRET,
-        allowed_updates=Update.ALL_TYPES,
+        allowed_updates=["message"],
         drop_pending_updates=True,
     )
     web_app = tornado.web.Application([
         (r"/", HealthHandler),
         (r"/health", HealthHandler),
         (r"/webhook", TelegramWebhookHandler, {"ptb_app": ptb_app, "secret_token": WEBHOOK_SECRET}),
-        (r"/whatsapp", WhatsAppWebhookHandler, {"ptb_app": ptb_app}),
     ])
     web_app.listen(port, address="0.0.0.0")
     ek_state = f"ON ({len(EARNKARO_API_TOKEN)} chars)" if EARNKARO_API_TOKEN else "MISSING"
     print(
-        f"Server live on port {port} | Telegram: {webhook_url} | WhatsApp: {render_url.rstrip('/')}/whatsapp "
-        f"| Channel: {CHANNEL_ID} | EarnKaro Token: {ek_state}",
+        f"DM Link Converter live on port {port} | Webhook: {webhook_url} "
+        f"| EarnKaro Token: {ek_state} | Cooldown: {USER_COOLDOWN_SECONDS:.0f}s | Max links: {MAX_LINKS_PER_MESSAGE}",
         flush=True,
     )
     await asyncio.Event().wait()
@@ -905,8 +872,8 @@ def main():
         print("ERROR: BOT_TOKEN or AFFILIATE_TAG is missing.", flush=True)
         sys.exit(1)
     app = ApplicationBuilder().token(BOT_TOKEN).build()
+    app.add_handler(CommandHandler(["start", "help"], handle_start))
     app.add_handler(CommandHandler("status", handle_status))
-    app.add_handler(CallbackQueryHandler(handle_vote, pattern=r"^vote:"))
     app.add_handler(MessageHandler((filters.TEXT | filters.CAPTION) & ~filters.COMMAND, handle_message))
     render_url = os.environ.get("RENDER_EXTERNAL_URL", "").strip()
     if not render_url and os.environ.get("RENDER_SERVICE_NAME", "").strip():
@@ -914,7 +881,7 @@ def main():
     if render_url:
         asyncio.run(run_web_server(app, render_url, int(os.environ.get("PORT", 10000))))
     else:
-        app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
+        app.run_polling(allowed_updates=["message"], drop_pending_updates=True)
 
 
 if __name__ == "__main__":
