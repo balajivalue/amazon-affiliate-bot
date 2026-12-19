@@ -5,9 +5,12 @@ import json
 import os
 import re
 import socket
+import ssl
 import sys
 import time
 import traceback
+import urllib.error
+import urllib.request
 from urllib.parse import parse_qs, unquote, urlencode, urlparse, urlunparse
 
 import httpx
@@ -102,12 +105,14 @@ HEADER_POOL = (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
             "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         ),
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        "Accept-Language": "en-IN,en;q=0.9",
-    },
-    {
-        "User-Agent": "TelegramBot (like TwitterBot)",
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+        "Accept-Language": "en-IN,en-US;q=0.9,en;q=0.8",
+        "Cache-Control": "no-cache",
+        "Upgrade-Insecure-Requests": "1",
+        "Sec-Fetch-Dest": "document",
+        "Sec-Fetch-Mode": "navigate",
+        "Sec-Fetch-Site": "none",
+        "Sec-Fetch-User": "?1",
     },
     {
         "User-Agent": (
@@ -116,6 +121,14 @@ HEADER_POOL = (
         ),
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "en-IN,en;q=0.9",
+        "Upgrade-Insecure-Requests": "1",
+        "Sec-Fetch-Dest": "document",
+        "Sec-Fetch-Mode": "navigate",
+        "Sec-Fetch-Site": "none",
+    },
+    {
+        "User-Agent": "TelegramBot (like TwitterBot)",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     },
 )
 NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
@@ -146,7 +159,7 @@ TOKEN_ERROR_CODES = ("missing_earnkaro_token", "earnkaro_http_401", "earnkaro_ht
 USER_LAST_REQUEST = {}
 CONVERT_CACHE = {}
 LAST_ADMIN_ALERT = {}
-STATS = {"ok": 0, "failed": 0, "cache_hits": 0}
+STATS = {"ok": 0, "failed": 0, "cache_hits": 0, "last_fail": "none"}
 
 
 def host_matches(host: str, domains) -> bool:
@@ -165,8 +178,11 @@ def is_skip_url(url: str) -> bool:
 
 def clean_matched_url(raw_url: str) -> str:
     trimmed = raw_url.strip().rstrip(".,;:!?)\"'>]")
-    return trimmed if trimmed.lower().startswith(("http://", "https://")) else f"https://{trimmed}"
-
+    if trimmed.lower().startswith("https://"):
+        return "https://" + trimmed[8:]
+    if trimmed.lower().startswith("http://"):
+        return "http://" + trimmed[7:]
+    return f"https://{trimmed}"
 
 def safe_multi_unquote(val: str) -> str:
     cur = val.strip()
@@ -188,41 +204,59 @@ def _is_disallowed_ip(ip_str: str) -> bool:
         or ip.is_loopback
         or ip.is_link_local
         or ip.is_multicast
-        or ip.is_reserved
         or ip.is_unspecified
     )
 
 
-async def is_safe_public_url(url: str) -> bool:
-    """Guard outbound link expansion against non-HTTP schemes, localhost, and private/metadata IPs."""
+def _is_trusted_shopping_host(host: str) -> bool:
+    h = (host or "").lower().strip(".")
+    return (
+        host_matches(h, ALL_SHORTENERS)
+        or is_amazon_host(h)
+        or any(k in h for k in STORE_HOST_KEYWORDS)
+    )
+
+
+async def check_safe_public_url(url: str):
+    """Return (is_safe, reason). Guards against non-HTTP schemes, creds, localhost & private/metadata IPs."""
     parsed = urlparse(url)
     if parsed.scheme.lower() not in ("http", "https"):
-        return False
+        return False, f"bad_scheme:{parsed.scheme}"
     host = (parsed.hostname or "").strip().lower().rstrip(".")
     if not host or "." not in host:
-        return False
+        return False, f"bad_host:{host}"
     if parsed.username or parsed.password:
-        return False
+        return False, "url_has_credentials"
     if host == "localhost" or host.endswith((".local", ".internal", ".localhost")):
-        return False
+        return False, f"local_host:{host}"
     try:
         ipaddress.ip_address(host)
-        return not _is_disallowed_ip(host)
+        if _is_disallowed_ip(host):
+            return False, f"disallowed_ip:{host}"
+        return True, "ok"
     except ValueError:
         pass
     try:
         loop = asyncio.get_running_loop()
         infos = await loop.getaddrinfo(host, None, type=socket.SOCK_STREAM)
-    except Exception:
-        return False
+    except Exception as e:
+        if _is_trusted_shopping_host(host):
+            return True, "ok_trusted_dns_fallback"
+        return False, f"dns_error:{type(e).__name__}:{e}"
     if not infos:
-        return False
+        if _is_trusted_shopping_host(host):
+            return True, "ok_trusted_dns_empty"
+        return False, "dns_empty"
     for info in infos:
         addr = info[4][0]
         if _is_disallowed_ip(addr):
-            return False
-    return True
+            return False, f"disallowed_ip:{addr}"
+    return True, "ok"
 
+
+async def is_safe_public_url(url: str) -> bool:
+    ok, _ = await check_safe_public_url(url)
+    return ok
 
 def extract_urls_from_message(message, raw_text: str) -> list:
     """Extract unique HTTP(S)/shopping URLs from message text, hidden hyperlinks, and inline buttons."""
@@ -338,27 +372,138 @@ def unwrap_query_redirect(url: str):
 
 def find_embedded_store_url(body: str):
     cleaned_body = html.unescape(body.replace(r"\/", "/").replace(r"\u0026", "&"))
+    fallback_amazon = None
     for variant in (cleaned_body, safe_multi_unquote(cleaned_body)):
         for m in EMBEDDED_TARGET_REGEX.finditer(variant):
             cand = m.group(0).rstrip(".,;:!?)\"'>]")
             if is_canonical_store_product(cand):
                 return cand
+            if not fallback_amazon and is_amazon_host((urlparse(cand).hostname or "").lower()):
+                fallback_amazon = cand
         sm = EMBEDDED_MYNTRA_SCHEME_REGEX.search(variant)
         if sm:
             return f"https://www.myntra.com/{sm.group(1)}/buy"
-    return None
+    return fallback_amazon
+
+def _unwrap_app_scheme_redirect(location: str):
+    low = location.lower()
+    if low.startswith("intent://"):
+        fb = re.search(r"S\.browser_fallback_url=([^;]+)", location)
+        if fb:
+            return safe_multi_unquote(fb.group(1))
+        if "scheme=myntra" in low:
+            sm = EMBEDDED_MYNTRA_SCHEME_REGEX.search(
+                "myntra://" + location[len("intent://"):].split("#", 1)[0]
+            )
+            return f"https://www.myntra.com/{sm.group(1)}/buy" if sm else None
+        if "scheme=http;" in low:
+            return "http://" + location[len("intent://"):].split("#", 1)[0]
+        return "https://" + location[len("intent://"):].split("#", 1)[0]
+    if low.startswith("myntra://"):
+        sm = EMBEDDED_MYNTRA_SCHEME_REGEX.search(location)
+        return f"https://www.myntra.com/{sm.group(1)}/buy" if sm else None
+    if low.startswith(("com.amazon.mobile.shopping.web://", "com.amazon.mobile.shopping://")):
+        decoded = safe_multi_unquote(location)
+        rest = location.split("://", 1)[1]
+        if rest.lower().startswith(("amazon.", "www.amazon.", "m.amazon.")):
+            return f"https://{rest}"
+        amz_match = re.search(
+            r"https?://(?:www\.|m\.)?amazon\.[a-z.]+[^\s\"'<>]+",
+            decoded,
+            re.IGNORECASE,
+        )
+        if amz_match:
+            return amz_match.group(0)
+        asin_match = re.search(
+            r"(?:asin=|/(?:dp|gp/product)/)([A-Z0-9]{10})(?=[/?&#]|$)",
+            decoded,
+            re.IGNORECASE,
+        )
+        if asin_match:
+            return f"https://www.amazon.in/dp/{asin_match.group(1).upper()}"
+        return None
+    if low.startswith("amzn://"):
+        decoded = safe_multi_unquote(location)
+        asin_match = re.search(
+            r"(?:asin=|/(?:dp|gp/product)/)([A-Z0-9]{10})(?=[/?&#]|$)",
+            decoded,
+            re.IGNORECASE,
+        )
+        if asin_match:
+            return f"https://www.amazon.in/dp/{asin_match.group(1).upper()}"
+        return None
+    return location
+
+
+def _is_amazon_redirect_wrapper(url: str) -> bool:
+    parsed = urlparse(url)
+    path_low = (parsed.path or "").lower()
+    if any(p in path_low for p in ("/gp/r.html", "/gp/redirect", "/exec/obidos/redirect")):
+        return True
+    return bool(unwrap_query_redirect(url))
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _build_ssl_context():
+    try:
+        import certifi
+        return ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        return ssl.create_default_context()
+
+
+def _urllib_probe_sync(url: str, headers: dict, method: str = "GET", timeout: float = 8.0):
+    """Fallback HTTP probe using stdlib urllib without following redirects."""
+    opener = urllib.request.build_opener(
+        _NoRedirectHandler(),
+        urllib.request.HTTPSHandler(context=_build_ssl_context()),
+    )
+    req = urllib.request.Request(url, headers=headers, method=method)
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            body = ""
+            if method == "GET" and ("text/html" in ctype or "text/plain" in ctype or not ctype):
+                body = resp.read(65536).decode("utf-8", errors="ignore")
+            return resp.status, (resp.headers.get("Location") or "").strip(), ctype, body, None
+    except urllib.error.HTTPError as e:
+        loc = (e.headers.get("Location") or "").strip() if e.headers else ""
+        ctype = (e.headers.get("Content-Type") or "").lower() if e.headers else ""
+        return e.code, loc, ctype, "", None
+    except Exception as e:
+        return 0, "", "", "", f"{type(e).__name__}:{str(e)[:80]}"
+
+
+def urljoin_fallback(base: str, loc: str) -> str:
+    from urllib.parse import urljoin
+    if loc.lower().startswith(("intent://", "myntra://", "amzn://", "com.amazon.")):
+        return loc
+    return urljoin(base, loc)
 
 
 async def expand_short_url(url: str) -> str:
     current = url
     visited = set()
-    deadline = time.monotonic() + 14.0
+    deadline = time.monotonic() + 16.0
     header_idx = 0
+    tried_head = set()
+    tried_urllib = set()
+    last_reason = "none"
 
     try:
         async with httpx.AsyncClient(follow_redirects=False, timeout=8.0) as client:
             for _ in range(10):
-                if time.monotonic() >= deadline or current in visited:
+                if time.monotonic() >= deadline:
+                    last_reason = f"expand_deadline:{urlparse(current).hostname or current[:60]}"
+                    print(f"[EXPAND STOP] Deadline exceeded: {url} (at {current})", flush=True)
+                    break
+                if current in visited:
+                    last_reason = f"redirect_loop:{urlparse(current).hostname or current[:60]}"
+                    print(f"[EXPAND STOP] Redirect loop: {url} (at {current})", flush=True)
                     break
                 visited.add(current)
 
@@ -370,56 +515,111 @@ async def expand_short_url(url: str) -> str:
                     current = unwrapped
                     continue
 
-                if current.lower().startswith("myntra://"):
-                    sm = EMBEDDED_MYNTRA_SCHEME_REGEX.search(current)
-                    if sm:
-                        return f"https://www.myntra.com/{sm.group(1)}/buy"
+                # Once already on amazon.* (and not a redirect wrapper), stop immediately to avoid Amazon 503s
+                cur_host = (urlparse(current).hostname or "").lower()
+                if is_amazon_host(cur_host) and not _is_amazon_redirect_wrapper(current):
+                    return current
+
+                if not current.lower().startswith(("http://", "https://")):
+                    app_target = _unwrap_app_scheme_redirect(current)
+                    if app_target and app_target != current:
+                        current = app_target
+                        continue
+                    last_reason = f"non_http_scheme:{current[:80]}"
+                    print(f"[EXPAND STOP] Non-HTTP URL: {current}", flush=True)
                     break
 
-                if not await is_safe_public_url(current):
-                    print(f"[EXPAND BLOCKED] Unsafe/private URL skipped: {current}", flush=True)
+                is_safe, reason = await check_safe_public_url(current)
+                if not is_safe:
+                    last_reason = f"expand_blocked:{reason[:80]}"
+                    print(f"[EXPAND BLOCKED] {reason} | {current}", flush=True)
                     break
 
                 headers = HEADER_POOL[header_idx % len(HEADER_POOL)]
-                response = await client.get(current, headers=headers)
-                if response.is_redirect:
-                    location = (response.headers.get("location") or "").strip()
-                    if not location:
+                try:
+                    response = await client.get(current, headers=headers)
+                    status = response.status_code
+                    location = (response.headers.get("location") or "").strip() if response.is_redirect else ""
+                    ctype = (response.headers.get("content-type") or "").lower()
+                    body = (
+                        response.text[:65536]
+                        if status == 200 and ("text/html" in ctype or "text/plain" in ctype or not ctype)
+                        else ""
+                    )
+                    httpx_err = None
+                    base_url_join = lambda loc: str(response.url.join(loc))
+                except Exception as e:
+                    status = 0
+                    location = ""
+                    ctype = ""
+                    body = ""
+                    httpx_err = f"httpx_{type(e).__name__}:{str(e)[:60]}"
+                    base_url_join = lambda loc: urljoin_fallback(current, loc)
+
+                if location:
+                    resolved = _unwrap_app_scheme_redirect(location)
+                    if not resolved:
+                        last_reason = f"app_redirect_unhandled:{location[:80]}"
+                        print(f"[EXPAND STOP] Unhandled app redirect: {location}", flush=True)
                         break
-                    if location.lower().startswith("intent://"):
-                        fb = re.search(r"S\.browser_fallback_url=([^;]+)", location)
-                        if fb:
-                            location = safe_multi_unquote(fb.group(1))
-                        elif "scheme=myntra" in location.lower():
-                            sm = EMBEDDED_MYNTRA_SCHEME_REGEX.search(
-                                "myntra://" + location[len("intent://"):].split("#", 1)[0]
+                    current = base_url_join(resolved)
+                    continue
+
+                if status in (0, 403, 405, 406, 429, 500, 502, 503, 504):
+                    if current not in tried_head:
+                        tried_head.add(current)
+                        try:
+                            head_resp = await client.head(current, headers=headers)
+                            if head_resp.is_redirect:
+                                hloc = (head_resp.headers.get("location") or "").strip()
+                                resolved = _unwrap_app_scheme_redirect(hloc) if hloc else None
+                                if resolved:
+                                    current = str(head_resp.url.join(resolved))
+                                    continue
+                        except Exception:
+                            pass
+                    if header_idx + 1 < len(HEADER_POOL):
+                        header_idx += 1
+                        visited.discard(current)
+                        continue
+                    # Final fallback: stdlib urllib (different TLS/header behavior than httpx)
+                    if current not in tried_urllib:
+                        tried_urllib.add(current)
+                        uloc = ""
+                        for method in ("HEAD", "GET"):
+                            ust, uloc, uct, ubody, uerr = await asyncio.to_thread(
+                                _urllib_probe_sync, current, HEADER_POOL[0], method, 8.0
                             )
-                            if sm:
-                                return f"https://www.myntra.com/{sm.group(1)}/buy"
-                            break
+                            if uloc:
+                                resolved = _unwrap_app_scheme_redirect(uloc)
+                                if resolved:
+                                    current = urljoin_fallback(current, resolved)
+                                    break
+                            if ust == 200 and ubody:
+                                status, ctype, body, httpx_err = ust, uct, ubody, None
+                                break
+                            if uerr:
+                                last_reason = f"urllib_{method.lower()}_{uerr}"
+                            elif ust:
+                                last_reason = f"http_{ust}:{cur_host}"
                         else:
-                            location = "https://" + location[len("intent://"):].split("#", 1)[0]
-                    elif location.lower().startswith("myntra://"):
-                        sm = EMBEDDED_MYNTRA_SCHEME_REGEX.search(location)
-                        if sm:
-                            return f"https://www.myntra.com/{sm.group(1)}/buy"
-                        break
-                    current = str(response.url.join(location))
-                    continue
+                            if last_reason == "none":
+                                last_reason = httpx_err or f"http_{status}:{cur_host}"
+                            print(f"[EXPAND STOP] urllib fallback failed ({last_reason}) url={current}", flush=True)
+                            break
+                        if current not in visited:
+                            continue
+                        if uloc:
+                            last_reason = f"redirect_loop:{cur_host}"
+                            print(f"[EXPAND STOP] urllib redirect loop: {current}", flush=True)
+                            break
 
-                if response.status_code in (403, 406, 429) and header_idx + 1 < len(HEADER_POOL):
-                    header_idx += 1
-                    visited.discard(current)
-                    continue
-
-                ctype = (response.headers.get("content-type") or "").lower()
-                host = (urlparse(current).hostname or "").lower()
                 if (
-                    response.status_code == 200
+                    status == 200
+                    and body
                     and ("text/html" in ctype or "text/plain" in ctype or not ctype)
-                    and not any(s in host for s in STORE_HOST_KEYWORDS)
+                    and not any(s in cur_host for s in STORE_HOST_KEYWORDS)
                 ):
-                    body = response.text[:65536]
                     embedded = find_embedded_store_url(body)
                     if embedded:
                         return embedded
@@ -428,15 +628,22 @@ async def expand_short_url(url: str) -> str:
                     if m:
                         target = m.group(1).strip()
                         if not target.lower().startswith(("javascript:", "mailto:", "about:", "#")):
-                            next_url = str(response.url.join(target))
+                            next_url = urljoin_fallback(current, target)
                             if next_url not in visited:
                                 current = next_url
                                 continue
+                last_reason = httpx_err or f"http_{status}:{cur_host}"
+                print(
+                    f"[EXPAND STOP] status={status} ctype={ctype or 'none'} err={httpx_err or 'none'} url={current}",
+                    flush=True,
+                )
                 break
     except Exception as e:
+        last_reason = f"expand_err:{type(e).__name__}:{str(e)[:80]}"
         print(f"[EXPAND WARN] {url} -> {type(e).__name__}: {e}", flush=True)
+    if last_reason != "none":
+        STATS["last_fail"] = last_reason
     return current
-
 
 def clean_ek_target_url(url: str) -> str:
     parsed = urlparse(url)
@@ -538,10 +745,14 @@ async def convert_any_store_url(url: str):
         return cached[0], cached[1], None
 
     if host_matches(orig_host, ALL_SHORTENERS) or not is_canonical_store_product(url):
+        prev_fail = STATS["last_fail"]
+        STATS["last_fail"] = "none"
         expanded = await expand_short_url(url)
         if expanded:
             url = expanded
             parsed = urlparse(url)
+        if STATS["last_fail"] == "none" and prev_fail != "none":
+            STATS["last_fail"] = prev_fail
     host = (parsed.hostname or "").lower()
 
     if is_skip_url(url):
@@ -572,6 +783,10 @@ async def convert_any_store_url(url: str):
 
     # Short Amazon link failed to expand to amazon.* (avoid wasting an EarnKaro API call)
     if host_matches(orig_host, SHORT_AMAZON_DOMAINS):
+        print(
+            f"[AMZ EXPAND FAIL] orig={orig_url} final={url} last_fail={STATS['last_fail']}",
+            flush=True,
+        )
         return orig_url, None, "amazon_expand_failed"
 
     # Reject unsafe/private/invalid non-store URLs before calling EarnKaro
@@ -723,6 +938,7 @@ async def handle_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"- Cooldown: {USER_COOLDOWN_SECONDS:.0f}s | Max links/msg: {MAX_LINKS_PER_MESSAGE}",
         f"- Cache: {len(CONVERT_CACHE)} entries (TTL {CACHE_TTL_SECONDS // 60}m)",
         f"- Conversions: {STATS['ok']} ok | {STATS['failed']} failed | {STATS['cache_hits']} cache hits",
+        f"- Last fail: {STATS['last_fail']}",
         f"- ADMIN_IDS: {sorted(ADMIN_IDS)}",
     ]
     await message.reply_text("\n".join(lines), link_preview_options=NO_PREVIEW)
@@ -788,6 +1004,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             STATS["failed"] += 1
             if err:
                 errors.append(err)
+                if err != "amazon_expand_failed" or STATS["last_fail"] == "none":
+                    STATS["last_fail"] = f"{err}:{u[:80]}"
 
     if any(e in TOKEN_ERROR_CODES for e in errors):
         first_tok_err = next(e for e in errors if e in TOKEN_ERROR_CODES)
@@ -799,8 +1017,11 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
     if not results:
+        err_text = friendly_error_message(errors, only_social=social_only)
+        if is_admin and not social_only:
+            err_text += f"\n\n[Admin debug] {STATS['last_fail']}"
         await message.reply_text(
-            friendly_error_message(errors, only_social=social_only),
+            err_text,
             link_preview_options=NO_PREVIEW,
         )
         return
