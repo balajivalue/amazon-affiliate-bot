@@ -27,7 +27,7 @@ from telegram.ext import (
 )
 
 URL_REGEX = re.compile(
-    r"(?:https?://|www\.|(?:amzn|amazn|fktr|fkrt|myntr|myntra|ajiio|bitli|spoo|ekaro|extp|clnk|wishlink|cutt|bit)\.[a-z]{2,}/|(?:amazon|flipkart|shopsy|ajio|meesho|nykaa|croma|tatacliq|jiomart|snapdeal|firstcry)\.[a-z.]{2,}/)\S+",
+    r"(?:https?://|www\.|link\.amazon/|(?:amzn|amazn|fktr|fkrt|myntr|myntra|ajiio|bitli|spoo|ekaro|extp|clnk|wishlink|cutt|bit)\.[a-z]{2,}/|(?:amazon|flipkart|shopsy|ajio|meesho|nykaa|croma|tatacliq|jiomart|snapdeal|firstcry)\.[a-z.]{2,}/)\S+",
     re.IGNORECASE,
 )
 GENERIC_ASIN_PATH_REGEX = re.compile(
@@ -48,7 +48,7 @@ EMBEDDED_MYNTRA_SCHEME_REGEX = re.compile(
 )
 
 SHORT_AMAZON_DOMAINS = (
-    "amzn.to", "amzn.in", "amzn.eu", "amzn.asia", "amazn.lt", "amazn.in", "amazn.to", "a.co",
+    "amzn.to", "amzn.in", "amzn.eu", "amzn.asia", "amazn.lt", "amazn.in", "amazn.to", "a.co", "link.amazon",
 )
 SHORT_FLIPKART_DOMAINS = (
     "fktr.in", "fkrt.it", "fkrt.cc", "fkrt.co", "fkrt.site", "fkrt.to", "fkrt.xyz", "fkrt.in", "fkrt.pro",
@@ -159,14 +159,40 @@ ENABLE_CONVERSION_LOGS = os.environ.get("ENABLE_CONVERSION_LOGS", "1").strip().l
 LOG_ADMIN_TESTS = os.environ.get("LOG_ADMIN_TESTS", "1").strip().lower() not in ("0", "false", "no", "off")
 IST = timezone(timedelta(hours=5, minutes=30))
 
+# Optional Amazon Creators API v3.2 config (India uses EU token endpoint)
+CREATORS_CLIENT_ID = os.environ.get("AMAZON_CREATORS_CLIENT_ID", "").strip()
+CREATORS_CLIENT_SECRET = os.environ.get("AMAZON_CREATORS_CLIENT_SECRET", "").strip()
+CREATORS_TOKEN_URL = os.environ.get(
+    "AMAZON_CREATORS_TOKEN_URL",
+    "https://api.amazon.co.uk/auth/o2/token",
+).strip()
+CREATORS_API_BASE_URL = os.environ.get(
+    "AMAZON_CREATORS_API_BASE_URL",
+    "https://creatorsapi.amazon",
+).strip().rstrip("/")
+CREATORS_MARKETPLACE = os.environ.get("AMAZON_CREATORS_MARKETPLACE", "www.amazon.in").strip()
+CREATORS_SCOPE = os.environ.get("AMAZON_CREATORS_SCOPE", "creatorsapi::default").strip()
+CREATORS_ENABLE_CARDS = (
+    bool(CREATORS_CLIENT_ID and CREATORS_CLIENT_SECRET)
+    and os.environ.get("AMAZON_CREATORS_ENABLE_CARDS", "1").strip().lower() not in ("0", "false", "no", "off")
+)
+# Hard-cap Amazon Creators API content cache at 24h (1440 min) per Amazon IP License
+AMAZON_ITEM_CACHE_TTL_SECONDS = max(
+    60,
+    min(86400, int(float(os.environ.get("AMAZON_CACHE_TTL_MINUTES", "30").strip() or "30") * 60)),
+)
+
 ADMIN_ALERT_COOLDOWN = 1800
 TOKEN_ERROR_CODES = ("missing_earnkaro_token", "earnkaro_http_401", "earnkaro_http_403", "earnkaro_auth_rejected")
 
 # In-memory state
 USER_LAST_REQUEST = {}
 CONVERT_CACHE = {}
+AMAZON_ITEM_CACHE = {}  # asin -> (card_dict, monotonic_ts)
+_CREATORS_TOKEN_CACHE = {"token": "", "expires_at": 0.0}
+_CREATORS_TOKEN_LOCK = None  # created lazily inside active event loop
 LAST_ADMIN_ALERT = {}
-STATS = {"ok": 0, "failed": 0, "cache_hits": 0, "last_fail": "none"}
+STATS = {"ok": 0, "failed": 0, "cache_hits": 0, "last_fail": "none", "creators_ok": 0, "creators_fail": 0}
 
 
 def host_matches(host: str, domains) -> bool:
@@ -725,6 +751,13 @@ def _prune_caches(now: float):
         for k in list(CONVERT_CACHE.keys())[:500]:
             CONVERT_CACHE.pop(k, None)
 
+    amz_cutoff = now - AMAZON_ITEM_CACHE_TTL_SECONDS
+    for k in [k for k, val in AMAZON_ITEM_CACHE.items() if val[1] < amz_cutoff]:
+        AMAZON_ITEM_CACHE.pop(k, None)
+    if len(AMAZON_ITEM_CACHE) > 500:
+        for k in list(AMAZON_ITEM_CACHE.keys())[:100]:
+            AMAZON_ITEM_CACHE.pop(k, None)
+
     cd_cutoff = now - max(60.0, USER_COOLDOWN_SECONDS * 4)
     for k in [k for k, ts in USER_LAST_REQUEST.items() if ts < cd_cutoff]:
         USER_LAST_REQUEST.pop(k, None)
@@ -735,21 +768,258 @@ def _fallback_store_label(url: str) -> str:
     return host or "Store"
 
 
-async def convert_any_store_url(url: str):
-    """Returns (converted_url, store_label, err_code)."""
+async def _get_creators_access_token(force_refresh: bool = False):
+    """Fetch and cache the 1-hour OAuth 2.0 Bearer token from Login with Amazon (v3.2)."""
+    if not (CREATORS_CLIENT_ID and CREATORS_CLIENT_SECRET):
+        return None, "missing_creators_credentials"
+
+    now = time.monotonic()
+    if not force_refresh and _CREATORS_TOKEN_CACHE["token"] and now < _CREATORS_TOKEN_CACHE["expires_at"]:
+        return _CREATORS_TOKEN_CACHE["token"], None
+
+    global _CREATORS_TOKEN_LOCK
+    if _CREATORS_TOKEN_LOCK is None:
+        _CREATORS_TOKEN_LOCK = asyncio.Lock()
+
+    async with _CREATORS_TOKEN_LOCK:
+        now = time.monotonic()
+        if not force_refresh and _CREATORS_TOKEN_CACHE["token"] and now < _CREATORS_TOKEN_CACHE["expires_at"]:
+            return _CREATORS_TOKEN_CACHE["token"], None
+
+        payload = {
+            "grant_type": "client_credentials",
+            "client_id": CREATORS_CLIENT_ID,
+            "client_secret": CREATORS_CLIENT_SECRET,
+            "scope": CREATORS_SCOPE,
+        }
+        try:
+            async with httpx.AsyncClient(timeout=12.0) as client:
+                resp = await client.post(
+                    CREATORS_TOKEN_URL,
+                    json=payload,
+                    headers={"Content-Type": "application/json"},
+                )
+            if resp.status_code != 200:
+                snippet = resp.text[:160].replace("\n", " ")
+                print(f"[CREATORS AUTH] HTTP {resp.status_code}: {snippet}", flush=True)
+                return None, f"creators_auth_http_{resp.status_code}"
+            data = resp.json()
+            token = (data.get("access_token") or "").strip()
+            expires_in = int(data.get("expires_in") or 3600)
+            if not token:
+                print(f"[CREATORS AUTH] Missing access_token: {str(data)[:160]}", flush=True)
+                return None, "creators_auth_no_token"
+            _CREATORS_TOKEN_CACHE["token"] = token
+            _CREATORS_TOKEN_CACHE["expires_at"] = now + max(60, expires_in - 120)
+            return token, None
+        except Exception as e:
+            print(f"[CREATORS AUTH] Error: {type(e).__name__}: {e}", flush=True)
+            return None, f"creators_auth_err:{type(e).__name__}"
+
+
+def _parse_creators_item(item: dict, asin: str, fetched_at_ist: str):
+    """Extract clean card fields from a Creators API v3 GetItems item object."""
+    if not isinstance(item, dict):
+        return None
+    title = ((item.get("itemInfo") or {}).get("title") or {}).get("displayValue") or ""
+    image_url = (((item.get("images") or {}).get("primary") or {}).get("large") or {}).get("url") or ""
+    if not image_url:
+        image_url = (((item.get("images") or {}).get("primary") or {}).get("medium") or {}).get("url") or ""
+    detail_url = (item.get("detailPageURL") or "").strip()
+
+    price_display = ""
+    mrp_display = ""
+    savings_pct = None
+    avail_type = ""
+    avail_msg = ""
+
+    listings = ((item.get("offersV2") or {}).get("listings")) or []
+    if isinstance(listings, list) and listings:
+        chosen = next((l for l in listings if isinstance(l, dict) and l.get("isBuyBoxWinner")), None) or listings[0]
+        if isinstance(chosen, dict):
+            price_obj = chosen.get("price") or {}
+            price_display = ((price_obj.get("money") or {}).get("displayAmount") or "").strip()
+            savings_obj = price_obj.get("savings") or {}
+            pct_raw = savings_obj.get("percentage")
+            if isinstance(pct_raw, (int, float)) and pct_raw > 0:
+                savings_pct = int(round(pct_raw))
+            mrp_display = (((price_obj.get("savingBasis") or {}).get("money") or {}).get("displayAmount") or "").strip()
+            avail_obj = chosen.get("availability") or {}
+            avail_type = (avail_obj.get("type") or "").strip().upper()
+            avail_msg = (avail_obj.get("message") or "").strip()
+
+    if not any((title, image_url, price_display, detail_url)):
+        return None
+    return {
+        "asin": asin,
+        "title": title.strip(),
+        "image_url": image_url.strip(),
+        "detail_url": detail_url,
+        "price_display": price_display,
+        "mrp_display": mrp_display,
+        "savings_pct": savings_pct,
+        "avail_type": avail_type,
+        "avail_msg": avail_msg,
+        "fetched_at_ist": fetched_at_ist,
+    }
+
+
+async def fetch_amazon_creators_item(asin: str):
+    """Return (card_dict, err_code) for a single Amazon ASIN using Creators API GetItems."""
+    if not CREATORS_ENABLE_CARDS or not asin:
+        return None, "creators_disabled"
+
+    now = time.monotonic()
+    cached = AMAZON_ITEM_CACHE.get(asin.upper())
+    if cached and (now - cached[1]) < AMAZON_ITEM_CACHE_TTL_SECONDS:
+        return cached[0], None
+
+    endpoint = f"{CREATORS_API_BASE_URL}/catalog/v1/getItems"
+    payload = {
+        "itemIds": [str(asin).upper()],
+        "itemIdType": "ASIN",
+        "marketplace": CREATORS_MARKETPLACE,
+        "partnerTag": AFFILIATE_TAG,
+        "resources": [
+            "itemInfo.title",
+            "images.primary.large",
+            "offersV2.listings.price",
+            "offersV2.listings.availability",
+        ],
+    }
+
+    for attempt in range(2):
+        token, tok_err = await _get_creators_access_token(force_refresh=(attempt > 0))
+        if not token:
+            STATS["creators_fail"] += 1
+            return None, tok_err
+
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "x-marketplace": CREATORS_MARKETPLACE,
+        }
+        try:
+            async with httpx.AsyncClient(timeout=12.0) as client:
+                resp = await client.post(endpoint, json=payload, headers=headers)
+            if resp.status_code == 401 and attempt == 0:
+                print("[CREATORS API] 401 received, refreshing LwA token once...", flush=True)
+                continue
+            if resp.status_code != 200:
+                snippet = resp.text[:160].replace("\n", " ")
+                print(f"[CREATORS API] HTTP {resp.status_code} ({asin}): {snippet}", flush=True)
+                STATS["creators_fail"] += 1
+                return None, f"creators_http_{resp.status_code}"
+
+            data = resp.json()
+            items = ((data.get("itemsResult") or {}).get("items")) or []
+            matched = next(
+                (it for it in items if isinstance(it, dict) and str(it.get("asin", "")).upper() == asin.upper()),
+                items[0] if items else None,
+            )
+            if not matched:
+                errs = data.get("errors") or []
+                err_code = errs[0].get("code", "item_not_found") if (errs and isinstance(errs[0], dict)) else "item_not_found"
+                print(f"[CREATORS API] No item for {asin}: {err_code}", flush=True)
+                STATS["creators_fail"] += 1
+                return None, f"creators_{err_code}"
+
+            fetched_at_ist = datetime.now(IST).strftime("%d %b %Y, %I:%M %p IST")
+            card = _parse_creators_item(matched, asin.upper(), fetched_at_ist)
+            if not card:
+                STATS["creators_fail"] += 1
+                return None, "creators_empty_item"
+
+            AMAZON_ITEM_CACHE[asin.upper()] = (card, now)
+            STATS["creators_ok"] += 1
+            return card, None
+        except Exception as e:
+            print(f"[CREATORS API] Error ({asin}): {type(e).__name__}: {e}", flush=True)
+            STATS["creators_fail"] += 1
+            return None, f"creators_err:{type(e).__name__}"
+
+    STATS["creators_fail"] += 1
+    return None, "creators_retry_exhausted"
+
+
+def _build_amazon_card_caption(card: dict, final_url: str, failed_count: int = 0, truncated_count: int = 0):
+    """Format an Amazon Creators API product card caption (photo URL passed directly, never stored locally)."""
+    title = (card.get("title") or "").strip()
+    if len(title) > 180:
+        title = title[:177].rstrip() + "..."
+    lines = [f"<b>{html.escape(title)}</b>" if title else "<b>Amazon</b>"]
+
+    price_display = (card.get("price_display") or "").strip()
+    mrp_display = (card.get("mrp_display") or "").strip()
+    savings_pct = card.get("savings_pct")
+    if price_display:
+        price_line = f"💰 <b>{html.escape(price_display)}</b>"
+        extras = []
+        if mrp_display and mrp_display != price_display:
+            extras.append(f"<s>{html.escape(mrp_display)}</s>")
+        if savings_pct:
+            extras.append(f"({savings_pct}% off)")
+        if extras:
+            price_line += " " + " ".join(extras)
+        lines.append(price_line)
+
+    avail_type = (card.get("avail_type") or "").upper()
+    avail_msg = (card.get("avail_msg") or "").strip()
+    if avail_type in ("OUT_OF_STOCK", "UNAVAILABLE", "PREORDER", "IN_STOCK_SCARCE"):
+        label = avail_msg or avail_type.replace("_", " ").title()
+        lines.append(f"<i>{html.escape(label)}</i>")
+
+    lines.extend(["", html.escape(final_url)])
+
+    if price_display and card.get("fetched_at_ist"):
+        lines.extend([
+            "",
+            f"<i>Price as of {html.escape(card['fetched_at_ist'])} — accurate as of this time &amp; subject to change on Amazon.in.</i>",
+        ])
+
+    notes = []
+    if failed_count:
+        plural = "link" if failed_count == 1 else "links"
+        notes.append(f"{failed_count} {plural} couldn't be converted and were skipped.")
+    if truncated_count:
+        notes.append(f"Converted the first {MAX_LINKS_PER_MESSAGE} links (send the rest in another message).")
+    if notes:
+        lines.extend(["", f"<i>{html.escape(' '.join(notes))}</i>"])
+
+    if BOT_FOOTER:
+        lines.extend(["", html.escape(BOT_FOOTER)])
+
+    caption_html = "\n".join(lines).strip()
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("🛒 Go to Product", url=final_url)]])
+    return caption_html, kb
+
+
+async def convert_any_store_url(url: str, include_card: bool = False):
+    """Returns (converted_url, store_label, err_code) or 4-tuple with card_dict when include_card=True."""
     orig_url = url
     parsed = urlparse(url)
     orig_host = (parsed.hostname or "").lower()
 
+    def _ret(out_url, store_label, err_code, card=None):
+        return (out_url, store_label, err_code, card) if include_card else (out_url, store_label, err_code)
+
     if is_skip_url(url):
-        return url, None, "skipped_social_link"
+        return _ret(url, None, "skipped_social_link")
 
     cache_key = orig_url.rstrip("/")
     now = time.monotonic()
     cached = CONVERT_CACHE.get(cache_key)
     if cached and (now - cached[2]) < CACHE_TTL_SECONDS:
         STATS["cache_hits"] += 1
-        return cached[0], cached[1], None
+        cached_card = None
+        if include_card and cached[1] == "Amazon" and len(cached) >= 4 and cached[3]:
+            amz_cached = AMAZON_ITEM_CACHE.get(cached[3])
+            if amz_cached and (now - amz_cached[1]) < AMAZON_ITEM_CACHE_TTL_SECONDS:
+                cached_card = amz_cached[0]
+            elif CREATORS_ENABLE_CARDS:
+                fetched_card, _ = await fetch_amazon_creators_item(cached[3])
+                cached_card = fetched_card
+        return _ret(cached[0], cached[1], None, cached_card)
 
     if host_matches(orig_host, ALL_SHORTENERS) or not is_canonical_store_product(url):
         prev_fail = STATS["last_fail"]
@@ -763,18 +1033,26 @@ async def convert_any_store_url(url: str):
     host = (parsed.hostname or "").lower()
 
     if is_skip_url(url):
-        return url, None, "skipped_social_link"
+        return _ret(url, None, "skipped_social_link")
 
     store = detect_store(host) or detect_store(orig_host)
 
-    # Amazon uses direct Associates tagging (no EarnKaro token needed)
+    # Amazon uses direct Associates tagging (optionally enriched via Creators API v3.2)
     if is_amazon_host(host):
         clean_host = host.removeprefix("m.")
         if not clean_host.startswith("www."):
             clean_host = f"www.{clean_host}"
         asin = extract_asin(parsed)
+        card = None
         if asin:
             final_amz = f"https://{clean_host}/dp/{asin}?tag={AFFILIATE_TAG}"
+            if include_card and CREATORS_ENABLE_CARDS:
+                fetched_card, _ = await fetch_amazon_creators_item(asin)
+                if fetched_card:
+                    card = fetched_card
+                    # Use Amazon's unmodified vended detailPageURL per Creators API best practices
+                    if card.get("detail_url"):
+                        final_amz = card["detail_url"]
         else:
             clean_path = re.sub(r"/ref=[^/?#]*", "", parsed.path)
             raw_query = parse_qs(parsed.query, keep_blank_values=True)
@@ -785,8 +1063,8 @@ async def convert_any_store_url(url: str):
             }
             clean_query["tag"] = [AFFILIATE_TAG]
             final_amz = urlunparse(("https", clean_host, clean_path, "", urlencode(clean_query, doseq=True), ""))
-        CONVERT_CACHE[cache_key] = (final_amz, "Amazon", now)
-        return final_amz, "Amazon", None
+        CONVERT_CACHE[cache_key] = (final_amz, "Amazon", now, asin)
+        return _ret(final_amz, "Amazon", None, card)
 
     # Short Amazon link failed to expand to amazon.* (avoid wasting an EarnKaro API call)
     if host_matches(orig_host, SHORT_AMAZON_DOMAINS):
@@ -794,13 +1072,13 @@ async def convert_any_store_url(url: str):
             f"[AMZ EXPAND FAIL] orig={orig_url} final={url} last_fail={STATS['last_fail']}",
             flush=True,
         )
-        return orig_url, None, "amazon_expand_failed"
+        return _ret(orig_url, None, "amazon_expand_failed")
 
     # Reject unsafe/private/invalid non-store URLs before calling EarnKaro
     url_is_safe = await is_safe_public_url(url)
     orig_is_safe = url_is_safe if orig_url == url else await is_safe_public_url(orig_url)
     if not url_is_safe and not orig_is_safe:
-        return orig_url, None, "invalid_or_blocked_url"
+        return _ret(orig_url, None, "invalid_or_blocked_url")
 
     # All non-Amazon store links via EarnKaro
     clean_target = clean_ek_target_url(url) if store else url
@@ -819,10 +1097,10 @@ async def convert_any_store_url(url: str):
 
     if ek_link:
         label = store or _fallback_store_label(clean_target)
-        CONVERT_CACHE[cache_key] = (ek_link, label, now)
-        return ek_link, label, None
+        CONVERT_CACHE[cache_key] = (ek_link, label, now, None)
+        return _ret(ek_link, label, None)
 
-    return orig_url, None, err
+    return _ret(orig_url, None, err)
 
 
 async def notify_admins_throttled(bot, alert_key: str, text: str):
@@ -1006,6 +1284,7 @@ async def handle_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "- Mode: DM Link Converter (channel posting OFF)",
         f"- AFFILIATE_TAG: {AFFILIATE_TAG or 'MISSING'}",
         f"- EARNKARO_API_TOKEN: {ek_status}",
+        f"- Creators API: {'ON' if CREATORS_ENABLE_CARDS else 'OFF'} ({CREATORS_MARKETPLACE} | ok={STATS['creators_ok']} fail={STATS['creators_fail']} | token cached={'yes' if (_CREATORS_TOKEN_CACHE['token'] and time.monotonic() < _CREATORS_TOKEN_CACHE['expires_at']) else 'no'})",
         f"- EARNKARO_CONVERTER_URL: {EARNKARO_CONVERTER_URL}",
         f"- Cooldown: {USER_COOLDOWN_SECONDS:.0f}s | Max links/msg: {MAX_LINKS_PER_MESSAGE}",
         f"- Cache: {len(CONVERT_CACHE)} entries (TTL {CACHE_TTL_SECONDS // 60}m)",
@@ -1056,6 +1335,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     truncated_count = max(0, len(urls) - len(candidate_urls))
 
     results = []
+    cards = []
     log_entries = []
     seen_converted = set()
     errors = []
@@ -1063,7 +1343,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     failed_count = 0
 
     for u in candidate_urls:
-        converted, store, err = await convert_any_store_url(u)
+        converted, store, err, card = await convert_any_store_url(u, include_card=True)
         if err == "skipped_social_link":
             continue
         social_only = False
@@ -1072,6 +1352,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if norm_conv not in seen_converted:
                 seen_converted.add(norm_conv)
                 results.append((converted, store))
+                cards.append(card)
                 log_entries.append((u, converted, store))
                 STATS["ok"] += 1
         else:
@@ -1101,13 +1382,44 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    reply_html, keyboard = build_customer_reply(results, failed_count, truncated_count)
-    await message.reply_text(
-        reply_html,
-        parse_mode=ParseMode.HTML,
-        link_preview_options=NO_PREVIEW,
-        reply_markup=keyboard,
-    )
+    sent_card = False
+    if len(results) == 1 and cards[0]:
+        card_url = results[0][0]
+        caption_html, card_kb = _build_amazon_card_caption(
+            cards[0],
+            card_url,
+            failed_count=failed_count,
+            truncated_count=truncated_count,
+        )
+        img_url = cards[0].get("image_url") or ""
+        if img_url and len(caption_html) <= 1024:
+            try:
+                await message.reply_photo(
+                    photo=img_url,
+                    caption=caption_html,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=card_kb,
+                )
+                sent_card = True
+            except Exception as photo_err:
+                print(f"[CREATORS PHOTO WARN] Fallback to text: {type(photo_err).__name__}: {photo_err}", flush=True)
+        if not sent_card:
+            await message.reply_text(
+                caption_html,
+                parse_mode=ParseMode.HTML,
+                link_preview_options=NO_PREVIEW,
+                reply_markup=card_kb,
+            )
+            sent_card = True
+
+    if not sent_card:
+        reply_html, keyboard = build_customer_reply(results, failed_count, truncated_count)
+        await message.reply_text(
+            reply_html,
+            parse_mode=ParseMode.HTML,
+            link_preview_options=NO_PREVIEW,
+            reply_markup=keyboard,
+        )
 
     if log_entries and (not is_admin or LOG_ADMIN_TESTS):
         await log_conversion_event(
@@ -1123,6 +1435,9 @@ class HealthHandler(tornado.web.RequestHandler):
     def get(self):
         self.set_status(200)
         self.write("OK")
+
+    def head(self):
+        self.set_status(200)
 
 
 class TelegramWebhookHandler(tornado.web.RequestHandler):
@@ -1148,6 +1463,13 @@ class TelegramWebhookHandler(tornado.web.RequestHandler):
 
 
 async def run_web_server(ptb_app, render_url: str, port: int):
+    # Bind port early so Render health checks pass immediately during startup
+    web_app = tornado.web.Application([
+        (r"/", HealthHandler),
+        (r"/health", HealthHandler),
+        (r"/webhook", TelegramWebhookHandler, {"ptb_app": ptb_app, "secret_token": WEBHOOK_SECRET}),
+    ])
+    web_app.listen(port, address="0.0.0.0")
     await ptb_app.initialize()
     await ptb_app.start()
     webhook_url = f"{render_url.rstrip('/')}/webhook"
@@ -1157,16 +1479,11 @@ async def run_web_server(ptb_app, render_url: str, port: int):
         allowed_updates=["message"],
         drop_pending_updates=True,
     )
-    web_app = tornado.web.Application([
-        (r"/", HealthHandler),
-        (r"/health", HealthHandler),
-        (r"/webhook", TelegramWebhookHandler, {"ptb_app": ptb_app, "secret_token": WEBHOOK_SECRET}),
-    ])
-    web_app.listen(port, address="0.0.0.0")
     ek_state = f"ON ({len(EARNKARO_API_TOKEN)} chars)" if EARNKARO_API_TOKEN else "MISSING"
+    cr_state = "ON" if CREATORS_ENABLE_CARDS else "OFF"
     print(
         f"DM Link Converter live on port {port} | Webhook: {webhook_url} "
-        f"| EarnKaro Token: {ek_state} | Cooldown: {USER_COOLDOWN_SECONDS:.0f}s | Max links: {MAX_LINKS_PER_MESSAGE}",
+        f"| EarnKaro: {ek_state} | Creators API: {cr_state} | Cooldown: {USER_COOLDOWN_SECONDS:.0f}s | Max links: {MAX_LINKS_PER_MESSAGE}",
         flush=True,
     )
     await asyncio.Event().wait()
